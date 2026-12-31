@@ -1,0 +1,64 @@
+; Phase 3 Demo: ByteVec auto-growing WASM encoder + inline tests
+⟨fn :name push_uleb128 :params ⟦(out ByteVec) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name byte :type i32 :val ⟨& v 0x7f⟩⟩
+    ⟨≔ :var v :val ⟨>> v 7⟩⟩
+    ⟨if :cond ⟨≡ v 0⟩
+      :then ⦃
+        ⟨vec_push :vec out :val byte⟩
+        ⟨≔ :var done :val true⟩
+      ⦄
+      :else ⦃
+        ⟨vec_push :vec out :val ⟨| byte 0x80⟩⟩
+      ⦄⟩
+  ⦄⟩
+⦄⟩
+
+⟨test :name uleb128_624485 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 2⟩⟩
+  ⟨call :fn push_uleb128 :args ⟦:out v :val 624485⟧⟩
+  ⟨let :name ok_len :type bool :val ⟨≡ ⟨vec_len :vec v⟩ 3⟩⟩
+  ⟨let :name b0 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 0⟩ 0xe5⟩⟩
+  ⟨let :name b1 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 1⟩ 0x8e⟩⟩
+  ⟨let :name b2 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 2⟩ 0x26⟩⟩
+  ⟨∧ ⟨∧ ok_len b0⟩ ⟨∧ b1 b2⟩⟩
+⦄ :expect true⟩
+
+⟨fn :name push_sleb128 :params ⟦(out ByteVec) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name byte :type i32 :val ⟨& v 0x7f⟩⟩
+    ⟨≔ :var v :val ⟨if :cond ⟨< v 0⟩
+      :then ⟨| ⟨>> v 7⟩ ⟨<< -1 25⟩⟩
+      :else ⟨>> v 7⟩⟩⟩
+    ⟨let :name sign_bit :type bool :val ⟨≠ ⟨& byte 0x40⟩ 0⟩⟩
+    ⟨let :name is_last :type bool :val ⟨∨ ⟨∧ ⟨≡ v 0⟩ ⟨¬ sign_bit⟩⟩ ⟨∧ ⟨≡ v -1⟩ sign_bit⟩⟩⟩
+    ⟨if :cond is_last
+      :then ⦃
+        ⟨vec_push :vec out :val byte⟩
+        ⟨≔ :var done :val true⟩
+      ⦄
+      :else ⦃
+        ⟨vec_push :vec out :val ⟨| byte 0x80⟩⟩
+      ⦄⟩
+  ⦄⟩
+⦄⟩
+
+⟨test :name sleb128_neg1 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 2⟩⟩
+  ⟨call :fn push_sleb128 :args ⟦:out v :val -1⟧⟩
+  ⟨∧ ⟨≡ ⟨vec_len :vec v⟩ 1⟩ ⟨≡ ⟨vec_get :vec v :idx 0⟩ 0x7f⟩⟩
+⦄ :expect true⟩
+
+⟨test :name sleb128_neg624485 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 2⟩⟩
+  ⟨call :fn push_sleb128 :args ⟦:out v :val -624485⟧⟩
+  ⟨let :name ok_len :type bool :val ⟨≡ ⟨vec_len :vec v⟩ 3⟩⟩
+  ⟨let :name b0 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 0⟩ 0x9b⟩⟩
+  ⟨let :name b1 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 1⟩ 0xf1⟩⟩
+  ⟨let :name b2 :type bool :val ⟨≡ ⟨vec_get :vec v :idx 2⟩ 0x59⟩⟩
+  ⟨∧ ⟨∧ ok_len b0⟩ ⟨∧ b1 b2⟩⟩
+⦄ :expect true⟩

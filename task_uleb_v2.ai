@@ -1,0 +1,51 @@
+; Improved Task: Encode WASM magic header + ULEB128(624485)
+⟨fn :name write_wasm_header :params ⟦(buf Bytes) (pos i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨bytes_set :buf buf :idx pos :val 0x00⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 1⟩ :val 'a'⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 2⟩ :val 's'⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 3⟩ :val 'm'⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 4⟩ :val 0x01⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 5⟩ :val 0x00⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 6⟩ :val 0x00⟩
+  ⟨bytes_set :buf buf :idx ⟨+ pos 7⟩ :val 0x00⟩
+  ⟨+ pos 8⟩
+⦄⟩
+
+⟨fn :name write_uleb128 :params ⟦(buf Bytes) (pos i32) (val i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name p :type i32 :val pos⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name byte :type i32 :val ⟨& v 0x7f⟩⟩
+    ⟨≔ :var v :val ⟨>> v 7⟩⟩
+    ⟨if :cond ⟨≡ v 0⟩
+      :then ⦃
+        ⟨bytes_set :buf buf :idx p :val byte⟩
+        ⟨≔ :var p :val ⟨+ p 1⟩⟩
+        ⟨≔ :var done :val true⟩
+      ⦄
+      :else ⦃
+        ⟨bytes_set :buf buf :idx p :val ⟨| byte 0x80⟩⟩
+        ⟨≔ :var p :val ⟨+ p 1⟩⟩
+      ⦄⟩
+  ⦄⟩
+  p
+⦄⟩
+
+⟨fn :name build_sample_buffer :params ⟦⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨bytes_new :len 16⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn write_wasm_header :args ⟦:buf buf :pos 0⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn write_uleb128 :args ⟦:buf buf :pos p1 :val 624485⟧⟩⟩
+  buf
+⦄⟩
+
+⟨fn :name uleb128_size :params ⟦(val i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name count :type i32 :val 1⟩
+  ⟨let :name next :type i32 :val ⟨>> v 7⟩⟩
+  ⟨while :cond ⟨≠ next 0⟩ :body ⦃
+    ⟨≔ :var count :val ⟨+ count 1⟩⟩
+    ⟨≔ :var next :val ⟨>> next 7⟩⟩
+  ⦄⟩
+  count
+⦄⟩

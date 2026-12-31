@@ -1,0 +1,364 @@
+; AI-Lang Standard Library: std_wasm.ai
+; Stage 0 WebAssembly binary emitter primitives.
+
+⟨const :name WASM_VAL_I32 :type i32 :val 0x7f⟩
+⟨const :name WASM_TYPE_VOID :type i32 :val 0x40⟩
+⟨const :name WASM_SEC_TYPE :type i32 :val 1⟩
+⟨const :name WASM_SEC_FUNC :type i32 :val 3⟩
+⟨const :name WASM_SEC_EXPORT :type i32 :val 7⟩
+⟨const :name WASM_SEC_CODE :type i32 :val 10⟩
+⟨const :name WASM_EXPORT_FUNC :type i32 :val 0x00⟩
+
+; Control flow / locals / i32 opcodes
+⟨const :name WASM_OP_BLOCK :type i32 :val 0x02⟩
+⟨const :name WASM_OP_LOOP :type i32 :val 0x03⟩
+⟨const :name WASM_OP_IF :type i32 :val 0x04⟩
+⟨const :name WASM_OP_ELSE :type i32 :val 0x05⟩
+⟨const :name WASM_OP_END :type i32 :val 0x0b⟩
+⟨const :name WASM_OP_BR :type i32 :val 0x0c⟩
+⟨const :name WASM_OP_BR_IF :type i32 :val 0x0d⟩
+⟨const :name WASM_OP_CALL :type i32 :val 0x10⟩
+⟨const :name WASM_OP_DROP :type i32 :val 0x1a⟩
+⟨const :name WASM_OP_LOCAL_GET :type i32 :val 0x20⟩
+⟨const :name WASM_OP_LOCAL_SET :type i32 :val 0x21⟩
+⟨const :name WASM_OP_LOCAL_TEE :type i32 :val 0x22⟩
+⟨const :name WASM_OP_I32_CONST :type i32 :val 0x41⟩
+⟨const :name WASM_OP_I32_EQZ :type i32 :val 0x45⟩
+⟨const :name WASM_OP_I32_EQ :type i32 :val 0x46⟩
+⟨const :name WASM_OP_I32_NE :type i32 :val 0x47⟩
+⟨const :name WASM_OP_I32_LT_S :type i32 :val 0x48⟩
+⟨const :name WASM_OP_I32_GT_S :type i32 :val 0x4a⟩
+⟨const :name WASM_OP_I32_LE_S :type i32 :val 0x4c⟩
+⟨const :name WASM_OP_I32_GE_S :type i32 :val 0x4e⟩
+⟨const :name WASM_OP_I32_ADD :type i32 :val 0x6a⟩
+⟨const :name WASM_OP_I32_SUB :type i32 :val 0x6b⟩
+⟨const :name WASM_OP_I32_MUL :type i32 :val 0x6c⟩
+⟨const :name WASM_OP_I32_DIV_S :type i32 :val 0x6d⟩
+
+⟨fn :name vec_append_bytes :params ⟦(out ByteVec) (src Bytes)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name vec_append_vec :params ⟦(out ByteVec) (src ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨vec_len :vec src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨vec_push :vec out :val ⟨vec_get :vec src :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name vec_eq_bytes :params ⟦(v ByteVec) (expected Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨vec_len :vec v⟩⟩
+  ⟨when :cond ⟨≠ n ⟨bytes_len :buf expected⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨vec_get :vec v :idx i⟩ ⟨bytes_get :buf expected :idx i⟩⟩
+          :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name emit_uleb128 :params ⟦(out ByteVec) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name b :type i32 :val ⟨& v 0x7f⟩⟩
+    ⟨≔ :var v :val ⟨>>u v 7⟩⟩
+    ⟨if :cond ⟨≠ v 0⟩
+        :then ⟨vec_push :vec out :val ⟨| b 0x80⟩⟩
+        :else ⦃
+          ⟨vec_push :vec out :val b⟩
+          ⟨≔ :var done :val true⟩
+        ⦄⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_sleb128 :params ⟦(out ByteVec) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name v :type i32 :val val⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name b :type i32 :val ⟨& v 0x7f⟩⟩
+    ⟨≔ :var v :val ⟨>>s v 7⟩⟩
+    ⟨let :name sign :type i32 :val ⟨& b 0x40⟩⟩
+    ⟨if :cond ⟨∨ ⟨∧ ⟨≡ v 0⟩ ⟨≡ sign 0⟩⟩ ⟨∧ ⟨≡ v -1⟩ ⟨≠ sign 0⟩⟩⟩
+        :then ⦃
+          ⟨vec_push :vec out :val b⟩
+          ⟨≔ :var done :val true⟩
+        ⦄
+        :else ⟨vec_push :vec out :val ⟨| b 0x80⟩⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_wasm_header :params ⟦(out ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn vec_append_bytes :args ⟦:out out :src b"\x00asm\x01\x00\x00\x00"⟧⟩
+⦄⟩
+
+⟨fn :name emit_name :params ⟦(out ByteVec) (name Bytes)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val ⟨bytes_len :buf name⟩⟧⟩
+  ⟨call :fn vec_append_bytes :args ⟦:out out :src name⟧⟩
+⦄⟩
+
+⟨fn :name emit_func_type :params ⟦(out ByteVec) (n_params i32) (n_res i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨vec_push :vec out :val 0x60⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val n_params⟧⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n_params⟩ :body ⦃
+    ⟨vec_push :vec out :val WASM_VAL_I32⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val n_res⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i n_res⟩ :body ⦃
+    ⟨vec_push :vec out :val WASM_VAL_I32⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_export_func :params ⟦(out ByteVec) (name Bytes) (func_idx i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn emit_name :args ⟦:out out :name name⟧⟩
+  ⟨vec_push :vec out :val WASM_EXPORT_FUNC⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val func_idx⟧⟩
+⦄⟩
+
+⟨fn :name emit_func_body :params ⟦(out ByteVec) (body ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val ⟨+ ⟨vec_len :vec body⟩ 1⟩⟧⟩
+  ⟨vec_push :vec out :val 0x00⟩
+  ⟨call :fn vec_append_vec :args ⟦:out out :src body⟧⟩
+⦄⟩
+
+⟨fn :name emit_section :params ⟦(out ByteVec) (sec_id i32) (payload ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨vec_push :vec out :val sec_id⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val ⟨vec_len :vec payload⟩⟧⟩
+  ⟨call :fn vec_append_vec :args ⟦:out out :src payload⟧⟩
+⦄⟩
+
+⟨fn :name emit_single_func_wasm :params ⟦(out ByteVec) (name Bytes) (n_params i32) (n_i32_locals i32) (body ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn emit_wasm_header :args ⟦:out out⟧⟩
+  ; Type section: 1 func type (i32 * n_params) -> (i32)
+  ⟨let :name tsec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out tsec :val 1⟧⟩
+  ⟨call :fn emit_func_type :args ⟦:out tsec :n_params n_params :n_res 1⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_TYPE :payload tsec⟧⟩
+  ; Func section: 1 function of type 0
+  ⟨let :name fsec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out fsec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out fsec :val 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_FUNC :payload fsec⟧⟩
+  ; Export section: 1 exported function
+  ⟨let :name esec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out esec :val 1⟧⟩
+  ⟨call :fn emit_export_func :args ⟦:out esec :name name :func_idx 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_EXPORT :payload esec⟧⟩
+  ; Code section: optional i32 locals + body + end
+  ⟨let :name fbody :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨if :cond ⟨> n_i32_locals 0⟩
+      :then ⦃
+        ⟨call :fn emit_uleb128 :args ⟦:out fbody :val 1⟧⟩
+        ⟨call :fn emit_uleb128 :args ⟦:out fbody :val n_i32_locals⟧⟩
+        ⟨vec_push :vec fbody :val WASM_VAL_I32⟩
+      ⦄
+      :else ⟨vec_push :vec fbody :val 0x00⟩⟩
+  ⟨call :fn vec_append_vec :args ⟦:out fbody :src body⟧⟩
+  ⟨vec_push :vec fbody :val WASM_OP_END⟩
+  ⟨let :name csec :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out csec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out csec :val ⟨vec_len :vec fbody⟩⟧⟩
+  ⟨call :fn vec_append_vec :args ⟦:out csec :src fbody⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_CODE :payload csec⟧⟩
+⦄⟩
+
+⟨test :name test_std_wasm_header_and_leb :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out v⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out v :val 624485⟧⟩
+  ⟨call :fn emit_sleb128 :args ⟦:out v :val -1⟧⟩
+  ⟨call :fn vec_eq_bytes :args ⟦:v v :expected b"\x00asm\x01\x00\x00\x00\xe5\x8e\x26\x7f"⟧⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_wasm_helpers :body ⦃
+  ⟨let :name t :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_func_type :args ⟦:out t :n_params 2 :n_res 1⟧⟩
+  ⟨call :fn emit_export_func :args ⟦:out t :name b"add" :func_idx 0⟧⟩
+  ⟨call :fn vec_eq_bytes :args ⟦:v t :expected b"\x60\x02\x7f\x7f\x01\x7f\x03add\x00\x00"⟧⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_wasm_func_body :body ⦃
+  ⟨let :name b :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec b :val WASM_OP_I32_CONST⟩
+  ⟨call :fn emit_sleb128 :args ⟦:out b :val 42⟧⟩
+  ⟨vec_push :vec b :val WASM_OP_END⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_func_body :args ⟦:out out :body b⟧⟩
+  ⟨call :fn vec_eq_bytes :args ⟦:v out :expected b"\x04\x00\x41\x2a\x0b"⟧⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_wasm_single_func :body ⦃
+  ⟨let :name b :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec b :val WASM_OP_LOCAL_GET⟩
+  ⟨vec_push :vec b :val 0⟩
+  ⟨vec_push :vec b :val WASM_OP_LOCAL_GET⟩
+  ⟨vec_push :vec b :val 1⟩
+  ⟨vec_push :vec b :val WASM_OP_I32_ADD⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_single_func_wasm :args ⟦:out out :name b"add" :n_params 2 :n_i32_locals 0 :body b⟧⟩
+  ⟨call :fn vec_eq_bytes :args ⟦:v out :expected b"\x00asm\x01\x00\x00\x00\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\x00\x07\x07\x01\x03add\x00\x00\x0a\x09\x01\x07\x00\x20\x00\x20\x01\x6a\x0b"⟧⟩
+⦄ :expect true⟩
+
+⟨test :name test_utf8_bytes_literal :body ⦃
+  ⟨let :name s :type Bytes :val b"⟨a⟩"⟩
+  ⟨∧
+    ⟨≡ ⟨bytes_len :buf s⟩ 7⟩
+    ⟨≡ ⟨bytes_get :buf s :idx 0⟩ 0xe2⟩
+    ⟨≡ ⟨bytes_get :buf s :idx 6⟩ 0xa9⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name vec_starts_with :params ⟦(v ByteVec) (prefix Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name np :type i32 :val ⟨bytes_len :buf prefix⟩⟩
+  ⟨when :cond ⟨< ⟨vec_len :vec v⟩ np⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i np⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨vec_get :vec v :idx i⟩ ⟨bytes_get :buf prefix :idx i⟩⟩
+          :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨test :name test_vec_starts_with_and_ops :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out v⟧⟩
+  ⟨∧
+    ⟨call :fn vec_starts_with :args ⟦:v v :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩
+    ⟨¬ ⟨call :fn vec_starts_with :args ⟦:v v :prefix b"\x00asm\x02"⟧⟩⟩
+    ⟨≡ WASM_OP_LOCAL_TEE 0x22⟩
+    ⟨≡ WASM_OP_I32_EQZ 0x45⟩
+    ⟨≡ WASM_OP_I32_LE_S 0x4c⟩
+    ⟨≡ WASM_OP_I32_GE_S 0x4e⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨struct :name WasmFunc :fields ⟦(name Bytes) (n_params i32) (n_i32_locals i32) (body ByteVec) (export bool)⟧⟩
+
+⟨fn :name vec_starts_with_at :params ⟦(v ByteVec) (offset i32) (prefix Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name np :type i32 :val ⟨bytes_len :buf prefix⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨> ⟨+ offset np⟩ ⟨vec_len :vec v⟩⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i np⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨vec_get :vec v :idx ⟨+ offset i⟩⟩ ⟨bytes_get :buf prefix :idx i⟩⟩
+          :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name emit_func_body_locals :params ⟦(out ByteVec) (n_i32_locals i32) (body ByteVec)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name fbody :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨if :cond ⟨> n_i32_locals 0⟩
+      :then ⦃
+        ⟨call :fn emit_uleb128 :args ⟦:out fbody :val 1⟧⟩
+        ⟨call :fn emit_uleb128 :args ⟦:out fbody :val n_i32_locals⟧⟩
+        ⟨vec_push :vec fbody :val WASM_VAL_I32⟩
+      ⦄
+      :else ⟨vec_push :vec fbody :val 0x00⟩⟩
+  ⟨call :fn vec_append_vec :args ⟦:out fbody :src body⟧⟩
+  ⟨vec_push :vec fbody :val WASM_OP_END⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val ⟨vec_len :vec fbody⟩⟧⟩
+  ⟨call :fn vec_append_vec :args ⟦:out out :src fbody⟧⟩
+⦄⟩
+
+⟨fn :name emit_multi_func_wasm :params ⟦(out ByteVec) (funcs List<WasmFunc>)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name nf :type i32 :val ⟨list_len :list funcs⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out out⟧⟩
+  ; Type section: one type per function (i32 * n_params) -> (i32)
+  ⟨let :name tsec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out tsec :val nf⟧⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨call :fn emit_func_type :args ⟦:out tsec :n_params ⟨get :val fn_def :field n_params⟩ :n_res 1⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_TYPE :payload tsec⟧⟩
+  ; Func section: function i has type i
+  ⟨let :name fsec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out fsec :val nf⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨call :fn emit_uleb128 :args ⟦:out fsec :val i⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_FUNC :payload fsec⟧⟩
+  ; Export section: emit only functions with export == true
+  ⟨let :name nexp :type i32 :val 0⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨when :cond ⟨get :val fn_def :field export⟩ :then ⟨≔ :var nexp :val ⟨+ nexp 1⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨> nexp 0⟩ :then ⦃
+    ⟨let :name esec :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+    ⟨call :fn emit_uleb128 :args ⟦:out esec :val nexp⟧⟩
+    ⟨≔ :var i :val 0⟩
+    ⟨while :cond ⟨< i nf⟩ :body ⦃
+      ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+      ⟨when :cond ⟨get :val fn_def :field export⟩ :then ⦃
+        ⟨call :fn emit_export_func :args ⟦:out esec :name ⟨get :val fn_def :field name⟩ :func_idx i⟧⟩
+      ⦄⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+    ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_EXPORT :payload esec⟧⟩
+  ⦄⟩
+  ; Code section
+  ⟨let :name csec :type ByteVec :val ⟨vec_new :cap 128⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out csec :val nf⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨call :fn emit_func_body_locals :args ⟦:out csec :n_i32_locals ⟨get :val fn_def :field n_i32_locals⟩ :body ⟨get :val fn_def :field body⟩⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_CODE :payload csec⟧⟩
+⦄⟩
+
+⟨test :name test_multi_func_and_vec_at :body ⦃
+  ; func 0: helper double(x) = x + x (not exported)
+  ⟨let :name b0 :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec b0 :val WASM_OP_LOCAL_GET⟩
+  ⟨vec_push :vec b0 :val 0⟩
+  ⟨vec_push :vec b0 :val WASM_OP_LOCAL_GET⟩
+  ⟨vec_push :vec b0 :val 0⟩
+  ⟨vec_push :vec b0 :val WASM_OP_I32_ADD⟩
+  ; func 1: quad(x) = double(double(x)) (exported)
+  ⟨let :name b1 :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec b1 :val WASM_OP_LOCAL_GET⟩
+  ⟨vec_push :vec b1 :val 0⟩
+  ⟨vec_push :vec b1 :val WASM_OP_CALL⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out b1 :val 0⟧⟩
+  ⟨vec_push :vec b1 :val WASM_OP_CALL⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out b1 :val 0⟧⟩
+  ⟨let :name funcs :type List<WasmFunc> :val ⟨list_new :elem WasmFunc :cap 2⟩⟩
+  ⟨list_push :list funcs :val ⟨new :type WasmFunc :fields ⟦:name b"dbl" :n_params 1 :n_i32_locals 0 :body b0 :export false⟧⟩⟩
+  ⟨list_push :list funcs :val ⟨new :type WasmFunc :fields ⟦:name b"quad" :n_params 1 :n_i32_locals 0 :body b1 :export true⟧⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 128⟩⟩
+  ⟨call :fn emit_multi_func_wasm :args ⟦:out out :funcs funcs⟧⟩
+  ⟨∧
+    ⟨≡ WASM_OP_CALL 0x10⟩
+    ⟨≡ WASM_OP_DROP 0x1a⟩
+    ⟨call :fn vec_starts_with_at :args ⟦:v out :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩
+    ⟨call :fn vec_starts_with_at :args ⟦:v out :offset 8 :prefix b"\x01"⟧⟩
+  ⟩
+⦄ :expect true⟩

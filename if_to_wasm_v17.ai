@@ -1,0 +1,133 @@
+⟨import :path b"std_num.ai"⟩
+⟨import :path b"std_wasm.ai"⟩
+
+⟨struct :name CompRes :fields ⟦(ok bool) (next i32) (wasm ByteVec)⟧⟩
+
+⟨fn :name compile_expr :params ⟦(src Bytes) (offset i32) (code ByteVec)⟧ :ret CompRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset offset⟧⟩⟩
+  ⟨when :cond ⟨≥ pos n⟩
+        :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next pos :wasm code⟧⟩⟩⟩
+
+  ; 単独識別子 x
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx pos⟩ 'x'⟩
+        :then ⦃
+          ⟨let :name nx :type i32 :val ⟨+ pos 1⟩⟩
+          ⟨let :name is_x :type bool :val
+            ⟨if :cond ⟨≥ nx n⟩
+                :then true
+                :else ⟨¬ ⟨call :fn is_alnum :args ⟦:ch ⟨bytes_get :buf src :idx nx⟩⟧⟩⟩⟩⟩
+          ⟨when :cond is_x
+                :then ⦃
+                  ⟨vec_push :vec code :val WASM_OP_LOCAL_GET⟩
+                  ⟨vec_push :vec code :val 0⟩
+                  ⟨return :val ⟨new :type CompRes :fields ⟦:ok true :next nx :wasm code⟧⟩⟩
+                ⦄⟩
+        ⦄⟩
+
+  ; ⟨ ... ⟩ 形式
+  ⟨when :cond ⟨call :fn bytes_starts_with :args ⟦:src src :offset pos :prefix b"⟨"⟧⟩
+        :then ⦃
+          ⟨let :name p1 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ pos 3⟩⟧⟩⟩
+          ⟨when :cond ⟨≥ p1 n⟩
+                :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next p1 :wasm code⟧⟩⟩⟩
+
+          ; if 式: ⟨if c t e⟩
+          ⟨when :cond ⟨call :fn bytes_starts_with :args ⟦:src src :offset p1 :prefix b"if"⟧⟩
+                :then ⦃
+                  ⟨let :name pa :type i32 :val ⟨+ p1 2⟩⟩
+                  ⟨let :name if_ok :type bool :val
+                    ⟨if :cond ⟨≥ pa n⟩
+                        :then false
+                        :else ⟨if :cond ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx pa⟩⟧⟩
+                                  :then true
+                                  :else ⟨call :fn bytes_starts_with :args ⟦:src src :offset pa :prefix b"⟨"⟧⟩⟩⟩⟩
+                  ⟨when :cond if_ok
+                        :then ⦃
+                          ⟨let :name rc :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset pa :code code⟧⟩⟩
+                          ⟨when :cond ⟨¬ ⟨get :val rc :field ok⟩⟩ :then ⟨return :val rc⟩⟩
+                          ⟨vec_push :vec code :val WASM_OP_IF⟩
+                          ⟨vec_push :vec code :val WASM_VAL_I32⟩
+                          ⟨let :name rt :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset ⟨get :val rc :field next⟩ :code code⟧⟩⟩
+                          ⟨when :cond ⟨¬ ⟨get :val rt :field ok⟩⟩ :then ⟨return :val rt⟩⟩
+                          ⟨vec_push :vec code :val WASM_OP_ELSE⟩
+                          ⟨let :name re :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset ⟨get :val rt :field next⟩ :code code⟧⟩⟩
+                          ⟨when :cond ⟨¬ ⟨get :val re :field ok⟩⟩ :then ⟨return :val re⟩⟩
+                          ⟨vec_push :vec code :val WASM_OP_END⟩
+                          ⟨let :name pend :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val re :field next⟩⟧⟩⟩
+                          ⟨when :cond ⟨¬ ⟨call :fn bytes_starts_with :args ⟦:src src :offset pend :prefix b"⟩"⟧⟩⟩
+                                :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next pend :wasm code⟧⟩⟩⟩
+                          ⟨return :val ⟨new :type CompRes :fields ⟦:ok true :next ⟨+ pend 3⟩ :wasm code⟧⟩⟩
+                        ⦄⟩
+                ⦄⟩
+
+          ; 二項演算子: + - * / < > ≡
+          ⟨let :name op :type i32 :val -1⟩
+          ⟨let :name oplen :type i32 :val 1⟩
+          ⟨cond :cases ⟦
+            (⟨call :fn bytes_starts_with :args ⟦:src src :offset p1 :prefix b"≡"⟧⟩ ⦃
+              ⟨≔ :var op :val WASM_OP_I32_EQ⟩
+              ⟨≔ :var oplen :val 3⟩
+            ⦄)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '+'⟩ ⟨≔ :var op :val WASM_OP_I32_ADD⟩)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '-'⟩ ⟨≔ :var op :val WASM_OP_I32_SUB⟩)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '*'⟩ ⟨≔ :var op :val WASM_OP_I32_MUL⟩)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '/'⟩ ⟨≔ :var op :val WASM_OP_I32_DIV_S⟩)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '<'⟩ ⟨≔ :var op :val WASM_OP_I32_LT_S⟩)
+            (⟨≡ ⟨bytes_get :buf src :idx p1⟩ '>'⟩ ⟨≔ :var op :val WASM_OP_I32_GT_S⟩)
+          ⟧ :else unit⟩
+          ⟨when :cond ⟨< op 0⟩
+                :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next p1 :wasm code⟧⟩⟩⟩
+          ⟨let :name r1 :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset ⟨+ p1 oplen⟩ :code code⟧⟩⟩
+          ⟨when :cond ⟨¬ ⟨get :val r1 :field ok⟩⟩ :then ⟨return :val r1⟩⟩
+          ⟨let :name r2 :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset ⟨get :val r1 :field next⟩ :code code⟧⟩⟩
+          ⟨when :cond ⟨¬ ⟨get :val r2 :field ok⟩⟩ :then ⟨return :val r2⟩⟩
+          ⟨let :name pend :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val r2 :field next⟩⟧⟩⟩
+          ⟨when :cond ⟨¬ ⟨call :fn bytes_starts_with :args ⟦:src src :offset pend :prefix b"⟩"⟧⟩⟩
+                :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next pend :wasm code⟧⟩⟩⟩
+          ⟨vec_push :vec code :val op⟩
+          ⟨return :val ⟨new :type CompRes :fields ⟦:ok true :next ⟨+ pend 3⟩ :wasm code⟧⟩⟩
+        ⦄⟩
+
+  ; 整数リテラル（負数含む）
+  ⟨let :name pr :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset pos⟧⟩⟩
+  ⟨if :cond ⟨get :val pr :field ok⟩
+      :then ⦃
+        ⟨vec_push :vec code :val WASM_OP_I32_CONST⟩
+        ⟨call :fn emit_sleb128 :args ⟦:out code :val ⟨get :val pr :field val⟩⟧⟩
+        ⟨new :type CompRes :fields ⟦:ok true :next ⟨get :val pr :field next⟩ :wasm code⟧⟩
+      ⦄
+      :else ⟨new :type CompRes :fields ⟦:ok false :next pos :wasm code⟧⟩⟩
+⦄⟩
+
+⟨fn :name compile_func_f :params ⟦(src Bytes)⟧ :ret CompRes :effects mem :body ⦃
+  ⟨let :name body :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_expr :args ⟦:src src :offset 0 :code body⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val r :field ok⟩⟩ :then ⟨return :val r⟩⟩
+  ⟨let :name pend :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val r :field next⟩⟧⟩⟩
+  ⟨when :cond ⟨≠ pend ⟨bytes_len :buf src⟩⟩
+        :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :next pend :wasm body⟧⟩⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 128⟩⟩
+  ⟨call :fn emit_single_func_wasm :args ⟦:out out :name b"f" :n_params 1 :n_i32_locals 0 :body body⟧⟩
+  ⟨new :type CompRes :fields ⟦:ok true :next pend :wasm out⟧⟩
+⦄⟩
+
+⟨test :name test_compile_abs :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_func_f :args ⟦:src b"⟨if ⟨< x 0⟩ ⟨- 0 x⟩ x⟩"⟧⟩⟩
+  ⟨get :val r :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name test_compile_arith :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_func_f :args ⟦:src b"⟨+ ⟨* x 2⟩ 1⟩"⟧⟩⟩
+  ⟨get :val r :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name test_compile_if_missing_else :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_func_f :args ⟦:src b"⟨if ⟨< x 0⟩ 1⟩"⟧⟩⟩
+  ⟨get :val r :field ok⟩
+⦄ :expect false⟩
+
+⟨test :name test_compile_eq_neg :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_func_f :args ⟦:src b"⟨if ⟨≡ x -5⟩ 1 0⟩"⟧⟩⟩
+  ⟨get :val r :field ok⟩
+⦄ :expect true⟩

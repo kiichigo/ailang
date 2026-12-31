@@ -1,0 +1,81 @@
+; WebAssembly binary module inspector (Phase 19 verification)
+⟨import :path b"std_bytes.ai"⟩
+⟨import :path b"std_num.ai"⟩
+⟨import :path b"std_wasm.ai"⟩
+
+⟨struct :name WasmStats :fields ⟦(ok bool) (section_count i32) (code_size i32) (has_export bool)⟧⟩
+
+⟨fn :name decode_uleb_at :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+  ⟨let :name len :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name pos :type i32 :val offset⟩
+  ⟨let :name val :type i32 :val 0⟩
+  ⟨let :name shift :type i32 :val 0⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨≥ pos len⟩ :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next pos⟧⟩⟩⟩
+    ⟨when :cond ⟨≥ shift 35⟩ :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next pos⟧⟩⟩⟩
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf src :idx pos⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨≔ :var val :val ⟨| val ⟨<< ⟨& b 0b0111_1111⟩ shift⟩⟩⟩
+    ⟨when :cond ⟨≡ ⟨& b 0b1000_0000⟩ 0⟩ :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok true :val val :next pos⟧⟩⟩⟩
+    ⟨≔ :var shift :val ⟨+ shift 7⟩⟩
+  ⦄⟩
+⦄⟩
+
+⟨fn :name inspect_wasm :params ⟦(src Bytes)⟧ :ret WasmStats :effects mem :body ⦃
+  ⟨let :name len :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< len 8⟩ ⟨¬ ⟨call :fn bytes_starts_with :args ⟦:src src :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩⟩ :then
+    ⟨return :val ⟨new :type WasmStats :fields ⟦:ok false :section_count 0 :code_size 0 :has_export false⟧⟩⟩⟩
+  ⟨let :name pos :type i32 :val 8⟩
+  ⟨let :name section_count :type i32 :val 0⟩
+  ⟨let :name code_size :type i32 :val 0⟩
+  ⟨let :name has_export :type bool :val false⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨≥ pos len⟩ :then ⟨break⟩⟩
+    ⟨let :name sec_id :type i32 :val ⟨bytes_get :buf src :idx pos⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨let :name sz :type ParseRes :val ⟨call :fn decode_uleb_at :args ⟦:src src :offset pos⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val sz :field ok⟩⟩ :then
+      ⟨return :val ⟨new :type WasmStats :fields ⟦:ok false :section_count 0 :code_size 0 :has_export false⟧⟩⟩⟩
+    ⟨let :name sec_len :type i32 :val ⟨get :val sz :field val⟩⟩
+    ⟨≔ :var pos :val ⟨get :val sz :field next⟩⟩
+    ⟨when :cond ⟨∨ ⟨< sec_len 0⟩ ⟨> sec_len ⟨- len pos⟩⟩⟩ :then
+      ⟨return :val ⟨new :type WasmStats :fields ⟦:ok false :section_count 0 :code_size 0 :has_export false⟧⟩⟩⟩
+    ⟨≔ :var section_count :val ⟨+ section_count 1⟩⟩
+    ⟨when :cond ⟨≡ sec_id WASM_SEC_EXPORT⟩ :then ⟨≔ :var has_export :val true⟩⟩
+    ⟨when :cond ⟨≡ sec_id WASM_SEC_CODE⟩ :then ⟨≔ :var code_size :val sec_len⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos sec_len⟩⟩
+  ⦄⟩
+  ⟨if :cond ⟨≡ pos len⟩
+      :then ⟨new :type WasmStats :fields ⟦:ok true :section_count section_count :code_size code_size :has_export has_export⟧⟩
+      :else ⟨new :type WasmStats :fields ⟦:ok false :section_count 0 :code_size 0 :has_export false⟧⟩⟩
+⦄⟩
+
+⟨test :name test_valid_single_func_module :body ⦃
+  ⟨let :name mod :type Bytes :val b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x05\x01\x01f\x00\x00\x0a\x04\x01\x02\x00\x0b"⟩
+  ⟨let :name st :type WasmStats :val ⟨call :fn inspect_wasm :args ⟦:src mod⟧⟩⟩
+  ⟨∧ ⟨get :val st :field ok⟩
+     ⟨≡ ⟨get :val st :field section_count⟩ 4⟩
+     ⟨get :val st :field has_export⟩
+     ⟨≡ ⟨get :val st :field code_size⟩ 4⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_decode_uleb_multibyte :body ⦃
+  ⟨let :name r :type ParseRes :val ⟨call :fn decode_uleb_at :args ⟦:src b"\xe5\x8e\x26" :offset 0⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩
+     ⟨≡ ⟨get :val r :field val⟩ 624485⟩
+     ⟨≡ ⟨get :val r :field next⟩ 3⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_bad_magic_header :body ⦃
+  ⟨let :name st1 :type WasmStats :val ⟨call :fn inspect_wasm :args ⟦:src b"\x00asm\x02\x00\x00\x00"⟧⟩⟩
+  ⟨let :name st2 :type WasmStats :val ⟨call :fn inspect_wasm :args ⟦:src b"\x00asm"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val st1 :field ok⟩⟩
+     ⟨¬ ⟨get :val st2 :field ok⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_truncated_section_and_uleb :body ⦃
+  ⟨let :name trunc_sec :type WasmStats :val ⟨call :fn inspect_wasm :args ⟦:src b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60"⟧⟩⟩
+  ⟨let :name trunc_uleb :type ParseRes :val ⟨call :fn decode_uleb_at :args ⟦:src b"\x80\x80" :offset 0⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val trunc_sec :field ok⟩⟩
+     ⟨¬ ⟨get :val trunc_uleb :field ok⟩⟩⟩
+⦄ :expect true⟩

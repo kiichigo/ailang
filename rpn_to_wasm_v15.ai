@@ -1,0 +1,92 @@
+⟨import :path b"std_num.ai"⟩
+⟨import :path b"std_wasm.ai"⟩
+
+⟨struct :name CompRes :fields ⟦(ok bool) (wasm ByteVec)⟧⟩
+
+⟨fn :name compile_rpn_wasm :params ⟦(src Bytes)⟧ :ret CompRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name depth :type i32 :val 0⟩
+  ⟨let :name code :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+    ⟨when :cond ⟨≥ i n⟩ :then ⟨break⟩⟩
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨if :cond ⟨call :fn is_digit :args ⟦:ch ch⟧⟩
+      :then ⦃
+        ⟨let :name pr :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src src :offset i⟧⟩⟩
+        ⟨when :cond ⟨¬ ⟨get :val pr :field ok⟩⟩
+          :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :wasm ⟨vec_new :cap 0⟩⟧⟩⟩⟩
+        ⟨vec_push :vec code :val WASM_OP_I32_CONST⟩
+        ⟨call :fn emit_sleb128 :args ⟦:out code :val ⟨get :val pr :field val⟩⟧⟩
+        ⟨≔ :var depth :val ⟨+ depth 1⟩⟩
+        ⟨≔ :var i :val ⟨get :val pr :field next⟩⟩
+      ⦄
+      :else ⦃
+        ⟨let :name op :type i32 :val
+          ⟨match :val ch
+            :cases ⟦('+' WASM_OP_I32_ADD) ('-' WASM_OP_I32_SUB) ('*' WASM_OP_I32_MUL) ('/' WASM_OP_I32_DIV_S)⟧
+            :else -1⟩⟩
+        ⟨when :cond ⟨∨ ⟨≡ op -1⟩ ⟨< depth 2⟩⟩
+          :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :wasm ⟨vec_new :cap 0⟩⟧⟩⟩⟩
+        ⟨vec_push :vec code :val op⟩
+        ⟨≔ :var depth :val ⟨- depth 1⟩⟩
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+  ⦄⟩
+  ⟨when :cond ⟨≠ depth 1⟩
+    :then ⟨return :val ⟨new :type CompRes :fields ⟦:ok false :wasm ⟨vec_new :cap 0⟩⟧⟩⟩⟩
+  ⟨vec_push :vec code :val WASM_OP_END⟩
+
+  ⟨let :name wasm :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out wasm⟧⟩
+
+  ⟨let :name type_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out type_sec :val 1⟧⟩
+  ⟨call :fn emit_func_type :args ⟦:out type_sec :n_params 0 :n_res 1⟧⟩
+  ⟨call :fn emit_section :args ⟦:out wasm :sec_id WASM_SEC_TYPE :payload type_sec⟧⟩
+
+  ⟨let :name func_sec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out func_sec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out func_sec :val 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out wasm :sec_id WASM_SEC_FUNC :payload func_sec⟧⟩
+
+  ⟨let :name exp_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out exp_sec :val 1⟧⟩
+  ⟨call :fn emit_name :args ⟦:out exp_sec :name b"main"⟧⟩
+  ⟨vec_push :vec exp_sec :val WASM_EXPORT_FUNC⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out exp_sec :val 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out wasm :sec_id WASM_SEC_EXPORT :payload exp_sec⟧⟩
+
+  ⟨let :name code_sec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out code_sec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out code_sec :val ⟨+ 1 ⟨vec_len :vec code⟩⟩⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out code_sec :val 0⟧⟩
+  ⟨call :fn vec_append_vec :args ⟦:out code_sec :src code⟧⟩
+  ⟨call :fn emit_section :args ⟦:out wasm :sec_id WASM_SEC_CODE :payload code_sec⟧⟩
+
+  ⟨new :type CompRes :fields ⟦:ok true :wasm wasm⟧⟩
+⦄⟩
+
+⟨test :name test_compile_basic :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_rpn_wasm :args ⟦:src b"3 4 + 2 *"⟧⟩⟩
+  ⟨let :name expected :type Bytes :val b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x07\x08\x01\x04main\x00\x00\x0a\x0c\x01\x0a\x00\x41\x03\x41\x04\x6a\x41\x02\x6c\x0b"⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨call :fn vec_eq_bytes :args ⟦:v ⟨get :val r :field wasm⟩ :expected expected⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_compile_underflow :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_rpn_wasm :args ⟦:src b"3 +"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_compile_leftover :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_rpn_wasm :args ⟦:src b"1 2"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_compile_unknown :body ⦃
+  ⟨let :name r :type CompRes :val ⟨call :fn compile_rpn_wasm :args ⟦:src b"3 4 ?"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩

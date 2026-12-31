@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# Generated WebAssembly binaries; regenerate from .ai sources with the compiler.
+*.wasm

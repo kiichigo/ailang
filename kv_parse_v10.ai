@@ -1,0 +1,78 @@
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name Entry :fields ⟦(tag i32) (val i32)⟧⟩
+
+⟨fn :name parse_kv :params ⟦(src Bytes)⟧ :ret List<Entry> :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name out :type List<Entry> :val ⟨list_new :elem Entry :cap 8⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨cond :cases ⟦
+      (⟨call :fn is_ws :args ⟦:ch ch⟧⟩ ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄)
+      (⟨≡ ch ';'⟩ ⦃
+        ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\n'⟩⟩ :body ⦃
+          ⟨≔ :var i :val ⟨+ i 1⟩⟩
+        ⦄⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨let :name key :type i32 :val ch⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨when :cond ⟨∨ ⟨≥ i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '='⟩⟩ :then ⦃
+        ⟨break⟩
+      ⦄⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨let :name v :type i32 :val ⟨call :fn parse_u32_at :args ⟦:src src :offset i⟧⟩⟩
+      ⟨when :cond ⟨< v 0⟩ :then ⦃
+        ⟨break⟩
+      ⦄⟩
+      ⟨list_push :list out :val ⟨new :type Entry :fields ⟦:tag key :val v⟧⟩⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_digit :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+    ⦄⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name lookup_kv :params ⟦(entries List<Entry>) (key i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list entries⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name e :type Entry :val ⟨list_get :list entries :idx i⟩⟩
+    ⟨when :cond ⟨≡ ⟨get :val e :field tag⟩ key⟩ :then ⦃
+      ⟨return :val ⟨get :val e :field val⟩⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨test :name test_parse_kv_basic :body ⦃
+  ⟨let :name es :type List<Entry> :val ⟨call :fn parse_kv :args ⟦:src b"; cfg\n a=10 \n b=250\nx=7\n"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨list_len :list es⟩ 3⟩
+     ⟨≡ ⟨call :fn lookup_kv :args ⟦:entries es :key 'a'⟧⟩ 10⟩
+     ⟨≡ ⟨call :fn lookup_kv :args ⟦:entries es :key 'b'⟧⟩ 250⟩
+     ⟨≡ ⟨call :fn lookup_kv :args ⟦:entries es :key 'x'⟧⟩ 7⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_lookup_missing :body ⦃
+  ⟨let :name es :type List<Entry> :val ⟨call :fn parse_kv :args ⟦:src b"; cfg\n a=10 \n b=250\nx=7\n"⟧⟩⟩
+  ⟨call :fn lookup_kv :args ⟦:entries es :key 'z'⟧⟩
+⦄ :expect -1⟩
+
+⟨test :name test_lookup_b :body ⦃
+  ⟨let :name es :type List<Entry> :val ⟨call :fn parse_kv :args ⟦:src b"; cfg\n a=10 \n b=250\nx=7\n"⟧⟩⟩
+  ⟨call :fn lookup_kv :args ⟦:entries es :key 'b'⟧⟩
+⦄ :expect 250⟩
+
+⟨test :name test_parse_kv_invalid_stops :body ⦃
+  ⟨let :name e1 :type List<Entry> :val ⟨call :fn parse_kv :args ⟦:src b"a=1\nbad\nb=2\n"⟧⟩⟩
+  ⟨let :name e2 :type List<Entry> :val ⟨call :fn parse_kv :args ⟦:src b"a=1\nb=-5\nc=3\n"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨list_len :list e1⟩ 1⟩
+     ⟨≡ ⟨call :fn lookup_kv :args ⟦:entries e1 :key 'a'⟧⟩ 1⟩
+     ⟨≡ ⟨list_len :list e2⟩ 1⟩
+     ⟨≡ ⟨call :fn lookup_kv :args ⟦:entries e2 :key 'a'⟧⟩ 1⟩⟩
+⦄ :expect true⟩

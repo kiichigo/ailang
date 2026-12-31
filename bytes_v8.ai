@@ -1,0 +1,37 @@
+; Phase 8: bytes_eq, bytes_slice, vec_to_bytes, vec_push_bytes tests
+
+⟨fn :name is_keyword :params ⟦(tok Bytes)⟧ :ret bool :effects pure :body
+  ⟨cond :cases ⟦
+    (⟨bytes_eq :a tok :b b"fn"⟩ true)
+    (⟨bytes_eq :a tok :b b"let"⟩ true)
+    (⟨bytes_eq :a tok :b b"struct"⟩ true)
+  ⟧ :else false⟩⟩
+
+⟨test :name test_bytes_eq :body ⦃
+  ⟨∧ ⟨bytes_eq :a b"hello" :b b"hello"⟩
+   ⟨∧ ⟨¬ ⟨bytes_eq :a b"hello" :b b"hellx"⟩⟩
+    ⟨∧ ⟨¬ ⟨bytes_eq :a b"hi" :b b"hello"⟩⟩
+     ⟨∧ ⟨bytes_eq :a b"" :b b""⟩
+      ⟨∧ ⟨call :fn is_keyword :args ⟦:tok b"struct"⟧⟩
+         ⟨¬ ⟨call :fn is_keyword :args ⟦:tok b"foo"⟧⟩⟩⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_bytes_slice :body ⦃
+  ⟨let :name src :type Bytes :val b"hello world!"⟩
+  ⟨let :name sub :type Bytes :val ⟨bytes_slice :buf src :start 6 :len 5⟩⟩
+  ⟨let :name empty :type Bytes :val ⟨bytes_slice :buf src :start 12 :len 0⟩⟩
+  ⟨∧ ⟨bytes_eq :a sub :b b"world"⟩
+   ⟨∧ ⟨≡ ⟨bytes_len :buf sub⟩ 5⟩
+      ⟨∧ ⟨bytes_eq :a empty :b b""⟩
+         ⟨≡ ⟨bytes_len :buf empty⟩ 0⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vec_bytes_roundtrip :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 4⟩⟩
+  ⟨vec_push_bytes :vec v :src b"hello"⟩
+  ⟨vec_push :vec v :val ' '⟩
+  ⟨vec_push_bytes :vec v :src b"ailang-phase8!"⟩
+  ⟨let :name out :type Bytes :val ⟨vec_to_bytes :vec v⟩⟩
+  ⟨∧ ⟨bytes_eq :a out :b b"hello ailang-phase8!"⟩
+     ⟨≡ ⟨bytes_len :buf out⟩ 20⟩⟩
+⦄ :expect true⟩

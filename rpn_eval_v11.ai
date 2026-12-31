@@ -1,0 +1,61 @@
+⟨import :path b"std_num.ai"⟩
+
+⟨fn :name eval_rpn :params ⟦(src Bytes)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name stack :type List<i32> :val ⟨list_new :elem i32 :cap 16⟩⟩
+  ⟨let :name sp :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨call :fn is_ws :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨call :fn is_digit :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨let :name val :type i32 :val ⟨call :fn parse_u32_at :args ⟦:src src :offset i⟧⟩⟩
+      ⟨when :cond ⟨< val 0⟩ :then ⟨return :val -1⟩⟩
+      ⟨if :cond ⟨< sp ⟨list_len :list stack⟩⟩
+        :then ⟨list_set :list stack :idx sp :val val⟩
+        :else ⟨list_push :list stack :val val⟩⟩
+      ⟨≔ :var sp :val ⟨+ sp 1⟩⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_digit :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨let :name op :type i32 :val ⟨match :val ch :cases ⟦
+      ('+' 1)
+      ('-' 2)
+      ('*' 3)
+      ('/' 4)
+    ⟧ :else 0⟩⟩
+    ⟨when :cond ⟨≡ op 0⟩ :then ⟨return :val -1⟩⟩
+    ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val -1⟩⟩
+    ⟨let :name b :type i32 :val ⟨list_get :list stack :idx ⟨- sp 1⟩⟩⟩
+    ⟨let :name a :type i32 :val ⟨list_get :list stack :idx ⟨- sp 2⟩⟩⟩
+    ⟨when :cond ⟨∧ ⟨≡ op 4⟩ ⟨≡ b 0⟩⟩ :then ⟨return :val -1⟩⟩
+    ⟨let :name res :type i32 :val ⟨match :val op :cases ⟦
+      (1 ⟨+ a b⟩)
+      (2 ⟨- a b⟩)
+      (3 ⟨* a b⟩)
+      (4 ⟨/ a b⟩)
+    ⟧ :else 0⟩⟩
+    ⟨list_set :list stack :idx ⟨- sp 2⟩ :val res⟩
+    ⟨≔ :var sp :val ⟨- sp 1⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨≠ sp 1⟩ :then ⟨return :val -1⟩⟩
+  ⟨list_get :list stack :idx 0⟩
+⦄⟩
+
+⟨test :name test_rpn_basic :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"3 4 + 2 *"⟧⟩ ⦄ :expect 14⟩
+
+⟨test :name test_rpn_compound :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"10 3 - 20 4 / +"⟧⟩ ⦄ :expect 12⟩
+
+⟨test :name test_rpn_div_zero :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"5 0 /"⟧⟩ ⦄ :expect -1⟩
+
+⟨test :name test_rpn_leftover :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"1 2"⟧⟩ ⦄ :expect -1⟩
+
+⟨test :name test_rpn_underflow :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"3 +"⟧⟩ ⦄ :expect -1⟩
+
+⟨test :name test_rpn_unknown :body ⦃ ⟨call :fn eval_rpn :args ⟦:src b"3 x +"⟧⟩ ⦄ :expect -1⟩

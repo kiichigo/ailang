@@ -1,0 +1,19 @@
+⟨fn :name is_ident_char :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨
+    ⟨in_range :val ch :lo 'a' :hi 'z'⟩
+    ⟨in_range :val ch :lo 'A' :hi 'Z'⟩
+    ⟨in_range :val ch :lo '0' :hi '9'⟩
+    ⟨≡ ch '_'⟩
+  ⟩
+⦄⟩
+
+⟨test :name test_phase8 :body ⦃
+  ⟨∧
+    ⟨call :fn is_ident_char :args ⟦:ch 'a'⟧⟩
+    ⟨call :fn is_ident_char :args ⟦:ch 'Z'⟧⟩
+    ⟨call :fn is_ident_char :args ⟦:ch '5'⟧⟩
+    ⟨call :fn is_ident_char :args ⟦:ch '_'⟧⟩
+    ⟨¬ ⟨call :fn is_ident_char :args ⟦:ch '@'⟧⟩⟩
+    ⟨¬ ⟨call :fn is_ident_char :args ⟦:ch ' '⟧⟩⟩
+  ⟩
+⦄ :expect true⟩

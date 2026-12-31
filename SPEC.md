@@ -1,0 +1,119 @@
+# AI-Lang (Phase 20) Specification
+
+A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
+
+## Lexical Rules & Delimiters
+- `⟨ ... ⟩`: Top-level forms (`import`, `const`, `fn`, `struct`, `test`), expressions, operators, calls
+- `⟦ ... ⟧`: Parameter lists, struct field lists, labeled call/new argument lists, `cond`/`match` case lists
+- `⦃ ... ⦄`: Sequential blocks (last expression is the block's value; supports flat `let` statements)
+- `( ... )`: Parameter/field pairs `(name type)` inside `⟦...⟧`, `(cond expr)` in `cond`, `(lit expr)` in `match`
+- `:label`: Required named arguments (where listed in signatures below; binary/unary operators take positional operands)
+- Comments: `;` to end of line
+- Literals:
+  - `i32`: decimal (`42`, `-1`, `1_000_000`), 32-bit hex (`0x00000000`–`0xffffffff`, `0x12_ab`), 32-bit binary (`0b0010_1010`, `0B1111_0000`); malformed digit separators (`1__0`, `10_`, `-1__0`, `0b_1`) fail with `E_SYNTAX`. Arithmetic (`+`, `-`, `*`) uses two's-complement 32-bit wraparound (matching WebAssembly `i32`).
+  - `char` (`i32`): ASCII char (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\\'`, `'\''`, `'\"'`, `'0'`)
+  - `bool`: `true`, `false`
+  - `Bytes`: UTF-8 byte-string literal `b"..."` (supports UTF-8 chars like `b"⟨a⟩"`, `\xNN` hex escapes like `b"\x00asm\x01"`, and `\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\0`)
+  - `Unit`: `unit`
+
+## Types & Effects
+- Base types: `i32`, `bool`, `Bytes`, `ByteVec`, `Unit`, `⊥` (bottom/diverging type for `return`, `break`, `continue`, and `loop` without `break`; unifies with any branch type `T` in `if`/`when`/`cond`/`match`). No implicit conversions between base types.
+- User-defined `struct` types (allocated on linear memory, passed by reference)
+- Generic dynamic array type: `List<T>` where `T` is any non-`Unit` type
+- Effects (`pure ⊆ mem`):
+  - `pure`: cannot allocate or mutate memory (`new`, `set`, `bytes_new`, `bytes_set`, `vec_new`, `vec_push`, `list_new`, `list_set`, `list_push`, `list_pop`, `list_clear`), and cannot call `mem` functions. Reading fields/elements IS allowed in `pure`.
+  - `mem`: can allocate, mutate, and call `mem` or `pure` functions (`pure ⊆ mem`).
+- **Evaluation order**: arguments and subexpressions evaluate strictly left-to-right. **`∧` and `∨` are short-circuiting** (compiled to WASM `if (result i32)` blocks), so bounds-checked guards like `⟨∧ ⟨< i n⟩ ⟨≡ ⟨bytes_get :buf s :idx i⟩ 'a'⟩⟩` are safe.
+
+## Linear Memory ABI (Host / JS Interop)
+All pointers are 32-bit byte offsets into exported linear `memory` (little-endian):
+- `Bytes` (`ptr`): `[i32 len at ptr+0][u8 data[len] at ptr+4]`
+- `ByteVec` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`u8 data[len]` at `data_ptr`)
+- `List<T>` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`i32` slots/refs at `data_ptr + idx*4`)
+- `struct` (`ptr`): fields packed in declaration order as 4-byte `i32` slots (`ptr + field_idx*4`)
+- Global `0` is the bump allocator heap pointer (internal).
+
+## Top-Level Forms, Modules & Standard Library
+```text
+⟨import :path b"std_bytes.ai"⟩
+⟨const :name WASM_VAL_I32 :type i32 :val 0x7f⟩
+⟨struct :name Token :fields ⟦(kind i32) (val i32)⟧⟩
+⟨fn :name my_fn :params ⟦(a i32) (b bool)⟧ :ret i32 :effects pure :body ⦃ ... ⦄⟩
+⟨test :name my_test :body ⦃ ... ⦄ :expect 42⟩
+```
+- `import`: resolves `:path` relative to the importing file; duplicate/diamond imports are deduplicated, cycles fail with `E_IMPORT_CYCLE`. Imported files contribute `const`, `struct`, and `fn` definitions only.
+- `const`: named `i32` or `bool` constant usable in expressions AND as `match` case patterns.
+
+### Standard Library Signatures
+`std_bytes.ai`:
+- `is_ws`, `is_digit`, `is_lower`, `is_upper`, `is_alpha`, `is_alnum`, `is_ident_cont`: `⟦(ch i32)⟧ -> bool` (`pure`; `is_ident_cont` includes `'_'`)
+- `skip_ws`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`)
+- `bytes_eq`: `⟦(a Bytes) (b Bytes)⟧ -> bool` (`pure`)
+- `bytes_starts_with`: `⟦(src Bytes) (offset i32) (prefix Bytes)⟧ -> bool` (`pure`)
+- `skip_prefix`: `⟦(src Bytes) (offset i32) (prefix Bytes)⟧ -> i32` (`pure`; returns `offset + bytes_len(prefix)` on match, else `-1`)
+- `skip_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_alnum`, else `-1`)
+- `skip_ident_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_ident_cont`, else `-1`)
+- `find_byte`: `⟦(src Bytes) (offset i32) (target i32)⟧ -> i32` (`pure`; returns index of first matching byte or `-1`)
+
+`std_num.ai` (imports `std_bytes.ai`):
+- `struct ParseRes`: `⟦(ok bool) (val i32) (next i32)⟧`
+- `abs_i32`: `⟦(x i32)⟧ -> i32` (`pure`)
+- `min_i32`, `max_i32`: `⟦(a i32) (b i32)⟧ -> i32` (`pure`)
+- `clamp_i32`: `⟦(x i32) (lo i32) (hi i32)⟧ -> i32` (`pure`)
+- `parse_u32_at`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; returns `-1` on failure)
+- `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; returns `{ok, val, next}`)
+- `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; supports optional leading `-`)
+
+`std_wasm.ai` (Stage 0 WASM binary emitter):
+- Section/type constants: `WASM_VAL_I32` (`0x7f`), `WASM_TYPE_VOID` (`0x40`), `WASM_SEC_TYPE` (`1`), `WASM_SEC_FUNC` (`3`), `WASM_SEC_EXPORT` (`7`), `WASM_SEC_CODE` (`10`), `WASM_EXPORT_FUNC` (`0x00`)
+- Opcode constants: `WASM_OP_BLOCK` (`0x02`), `WASM_OP_LOOP` (`0x03`), `WASM_OP_IF` (`0x04`), `WASM_OP_ELSE` (`0x05`), `WASM_OP_END` (`0x0b`), `WASM_OP_BR` (`0x0c`), `WASM_OP_BR_IF` (`0x0d`), `WASM_OP_CALL` (`0x10`), `WASM_OP_DROP` (`0x1a`), `WASM_OP_LOCAL_GET` (`0x20`), `WASM_OP_LOCAL_SET` (`0x21`), `WASM_OP_LOCAL_TEE` (`0x22`), `WASM_OP_I32_CONST` (`0x41`), `WASM_OP_I32_EQZ` (`0x45`), `WASM_OP_I32_EQ` (`0x46`), `WASM_OP_I32_NE` (`0x47`), `WASM_OP_I32_LT_S` (`0x48`), `WASM_OP_I32_GT_S` (`0x4a`), `WASM_OP_I32_LE_S` (`0x4c`), `WASM_OP_I32_GE_S` (`0x4e`), `WASM_OP_I32_ADD` (`0x6a`), `WASM_OP_I32_SUB` (`0x6b`), `WASM_OP_I32_MUL` (`0x6c`), `WASM_OP_I32_DIV_S` (`0x6d`)
+- `vec_append_bytes`: `⟦(out ByteVec) (src Bytes)⟧ -> Unit` (`mem`)
+- `vec_append_vec`: `⟦(out ByteVec) (src ByteVec)⟧ -> Unit` (`mem`)
+- `vec_eq_bytes`: `⟦(v ByteVec) (expected Bytes)⟧ -> bool` (`pure`)
+- `vec_starts_with`: `⟦(v ByteVec) (prefix Bytes)⟧ -> bool` (`pure`)
+- `vec_starts_with_at`: `⟦(v ByteVec) (offset i32) (prefix Bytes)⟧ -> bool` (`pure`)
+- `emit_uleb128`: `⟦(out ByteVec) (val i32)⟧ -> Unit` (`mem`)
+- `emit_sleb128`: `⟦(out ByteVec) (val i32)⟧ -> Unit` (`mem`)
+- `emit_wasm_header`: `⟦(out ByteVec)⟧ -> Unit` (`mem`)
+- `emit_name`: `⟦(out ByteVec) (name Bytes)⟧ -> Unit` (`mem`)
+- `emit_func_type`: `⟦(out ByteVec) (n_params i32) (n_res i32)⟧ -> Unit` (`mem`)
+- `emit_export_func`: `⟦(out ByteVec) (name Bytes) (func_idx i32)⟧ -> Unit` (`mem`)
+- `emit_func_body`: `⟦(out ByteVec) (body ByteVec)⟧ -> Unit` (`mem`; wraps `body` with byte length + `0` locals)
+- `emit_section`: `⟦(out ByteVec) (sec_id i32) (payload ByteVec)⟧ -> Unit` (`mem`)
+- `struct WasmFunc`: `⟦(name Bytes) (n_params i32) (n_i32_locals i32) (body ByteVec) (export bool)⟧`
+- `emit_func_body_locals`: `⟦(out ByteVec) (n_i32_locals i32) (body ByteVec)⟧ -> Unit` (`mem`; wraps `body` with byte length, optional `i32` locals, and trailing `end`)
+- `emit_single_func_wasm`: `⟦(out ByteVec) (name Bytes) (n_params i32) (n_i32_locals i32) (body ByteVec)⟧ -> Unit` (`mem`; emits full module header + Type/Func/Export/Code sections + trailing `end`)
+- `emit_multi_func_wasm`: `⟦(out ByteVec) (funcs List<WasmFunc>)⟧ -> Unit` (`mem`; emits full multi-function WASM module with `export` flags; type index equals func index)
+
+## Statements, Expressions & Control Flow
+- Flat `let` inside `⦃ ... ⦄` (scoped to end of block, cannot be last item): `⟨let :name x :type i32 :val 10⟩`
+- Scoped `let` expression: `⟨let :name x :type i32 :val 10 :in expr⟩`
+- Reassignment (`Unit`): `⟨≔ :var x :val 20⟩`
+- Conditional (both branches required, types unified with `⊥`): `⟨if :cond c :then t :else e⟩`
+- One-armed conditional (`Unit`; `:then` may be `Unit` or `⊥`): `⟨when :cond c :then t⟩`
+- Multi-way conditional (short-circuiting, types unified with `⊥`): `⟨cond :cases ⟦(c1 e1) (c2 e2)⟧ :else default⟩`
+- Literal/const pattern dispatch (`:val` evaluated once, `i32` or `bool`, types unified with `⊥`): `⟨match :val ch :cases ⟦('+' 1) (WASM_SEC_TYPE 2)⟧ :else 0⟩`
+- Loops:
+  - `⟨while :cond c :body ⦃ ... ⦄⟩` (`Unit`)
+  - `⟨loop :body ⦃ ... ⦄⟩` (`⊥` if no `break`, `Unit` if `break` is reachable)
+  - `⟨break⟩`, `⟨continue⟩` (`⊥`)
+- Early return (`⊥`; can diverge directly from non-`Unit` function bodies): `⟨return :val expr⟩` or `⟨return⟩`
+- Function call (labeled args; errors include `fn` and `expected_params`): `⟨call :fn my_fn :args ⟦:a 10 :b true⟧⟩`
+
+## Operators (Positional) & Structs / Safe Memory (Labeled)
+- **Positional operators (NO labels)**:
+  - Binary/variadic: `⟨+ a b⟩`, `⟨- a b⟩`, `⟨* a b⟩`, `⟨/ a b⟩`, `⟨% a b⟩`, `⟨& a b⟩`, `⟨| a b⟩`, `⟨<< a b⟩`, `⟨>>s a b⟩`, `⟨>>u a b⟩`, `⟨≡ a b⟩`, `⟨≠ a b⟩`, `⟨< a b⟩`, `⟨> a b⟩`, `⟨≤ a b⟩`, `⟨≥ a b⟩`, `⟨∧ a b ...⟩`, `⟨∨ a b ...⟩`
+  - Unary: `⟨¬ a⟩`
+- **Labeled operator**: `⟨in_range :val ch :lo '0' :hi '9'⟩`
+- **Structs (labeled)**: `⟨new :type T :fields ⟦:f1 v1 :f2 v2⟧⟩`, `⟨get :val s :field f⟩`, `⟨set :val s :field f :to x⟩`
+- **`Bytes` (labeled)**: `⟨bytes_new :len n⟩`, `⟨bytes_len :buf b⟩`, `⟨bytes_get :buf b :idx i⟩`, `⟨bytes_set :buf b :idx i :val byte⟩`
+- **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`
+- **`List<T>` (labeled)**: `⟨list_new :elem T :cap n⟩`, `⟨list_len :list l⟩`, `⟨list_get :list l :idx i⟩`, `⟨list_set :list l :idx i :val x⟩`, `⟨list_push :list l :val x⟩`, `⟨list_pop :list l⟩`, `⟨list_clear :list l⟩`
+
+## Tooling (`ailang/ai_lsp.py`)
+- `python3 ailang/ai_lsp.py symbols <file.ai>` (resolves imported files with `"from"` tags)
+- `python3 ailang/ai_lsp.py slice <file.ai> <symbol>` (resolves imported callees and structs with `"from"` tags)
+- `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
+- `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (for `import` forms, pass the `:path` string e.g. `std_bytes.ai` as `<symbol>`)
+- `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
+- `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)

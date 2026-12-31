@@ -1,0 +1,127 @@
+⟨import :path b"std_bytes.ai"⟩
+⟨import :path b"std_num.ai"⟩
+⟨import :path b"std_wasm.ai"⟩
+
+⟨struct :name BuildRes :fields ⟦(ok bool) (wasm ByteVec)⟧⟩
+
+⟨fn :name skip_ws :params ⟦(src Bytes) (pos i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val pos⟩
+  ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+⟨fn :name vec_eq :params ⟦(a ByteVec) (b ByteVec)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨vec_len :vec a⟩⟩
+  ⟨when :cond ⟨≠ n ⟨vec_len :vec b⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨vec_get :vec a :idx i⟩ ⟨vec_get :vec b :idx i⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name compile_bin_expr :params ⟦(src Bytes)⟧ :ret BuildRes :effects mem :body ⦃
+  ⟨let :name empty_wasm :type ByteVec :val ⟨vec_new :cap 0⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos 0⟧⟩⟩
+  ⟨let :name lhs_res :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset p⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val lhs_res :field ok⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨let :name lhs :type i32 :val ⟨get :val lhs_res :field val⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨get :val lhs_res :field next⟩⟧⟩⟩
+  ⟨when :cond ⟨≥ p2 n⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨let :name op :type i32 :val ⟨bytes_get :buf src :idx p2⟩⟩
+  ⟨let :name p3 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨+ p2 1⟩⟧⟩⟩
+  ⟨let :name rhs_res :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset p3⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val rhs_res :field ok⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨let :name rhs :type i32 :val ⟨get :val rhs_res :field val⟩⟩
+  ⟨let :name p4 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨get :val rhs_res :field next⟩⟧⟩⟩
+  ⟨when :cond ⟨≠ p4 n⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨when :cond ⟨∧ ⟨≡ op '/'⟩ ⟨≡ rhs 0⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨let :name valid_op :type bool :val ⟨match :val op :cases ⟦('+' true) ('-' true) ('*' true) ('/' true)⟧ :else false⟩⟩
+  ⟨when :cond ⟨¬ valid_op⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
+  ⟨let :name result :type i32 :val ⟨match :val op :cases ⟦('+' ⟨+ lhs rhs⟩) ('-' ⟨- lhs rhs⟩) ('*' ⟨* lhs rhs⟩) ('/' ⟨/ lhs rhs⟩)⟧ :else 0⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out out⟧⟩
+  ⟨let :name type_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec type_sec :val 1⟩
+  ⟨call :fn emit_func_type :args ⟦:out type_sec :n_params 0 :n_res 1⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_TYPE :payload type_sec⟧⟩
+  ⟨let :name func_sec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec func_sec :val 1⟩
+  ⟨vec_push :vec func_sec :val 0⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_FUNC :payload func_sec⟧⟩
+  ⟨let :name exp_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec exp_sec :val 1⟩
+  ⟨call :fn emit_export_func :args ⟦:out exp_sec :name b"f" :func_idx 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_EXPORT :payload exp_sec⟧⟩
+  ⟨let :name body :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec body :val WASM_OP_I32_CONST⟩
+  ⟨call :fn emit_sleb128 :args ⟦:out body :val result⟧⟩
+  ⟨vec_push :vec body :val WASM_OP_END⟩
+  ⟨let :name code_sec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨vec_push :vec code_sec :val 1⟩
+  ⟨call :fn emit_func_body :args ⟦:out code_sec :body body⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_CODE :payload code_sec⟧⟩
+  ⟨new :type BuildRes :fields ⟦:ok true :wasm out⟧⟩
+⦄⟩
+
+⟨test :name test_add_header_and_end :body ⦃
+  ⟨let :name r :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"12 + 30"⟧⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val r :field wasm⟩⟩
+  ⟨let :name wlen :type i32 :val ⟨vec_len :vec w⟩⟩
+  ⟨let :name hdr :type Bytes :val b"\x00asm\x01\x00\x00\x00"⟩
+  ⟨let :name hdr_ok :type bool :val ⟨≥ wlen 8⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨when :cond hdr_ok :then ⦃
+    ⟨while :cond ⟨< i 8⟩ :body ⦃
+      ⟨when :cond ⟨≠ ⟨vec_get :vec w :idx i⟩ ⟨bytes_get :buf hdr :idx i⟩⟩ :then ⟨≔ :var hdr_ok :val false⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨let :name end_ok :type bool :val ⟨∧ ⟨> wlen 0⟩ ⟨≡ ⟨vec_get :vec w :idx ⟨- wlen 1⟩⟩ WASM_OP_END⟩⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ hdr_ok end_ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_fold_equiv :body ⦃
+  ⟨let :name r1 :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"12 + 30"⟧⟩⟩
+  ⟨let :name r2 :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"6 * 7"⟧⟩⟩
+  ⟨∧ ⟨get :val r1 :field ok⟩ ⟨∧ ⟨get :val r2 :field ok⟩ ⟨call :fn vec_eq :args ⟦:a ⟨get :val r1 :field wasm⟩ :b ⟨get :val r2 :field wasm⟩⟧⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_neg_const_15 :body ⦃
+  ⟨let :name r :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"-10 + 25"⟧⟩⟩
+  ⟨let :name expected :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out expected⟧⟩
+  ⟨let :name type_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec type_sec :val 1⟩
+  ⟨call :fn emit_func_type :args ⟦:out type_sec :n_params 0 :n_res 1⟧⟩
+  ⟨call :fn emit_section :args ⟦:out expected :sec_id WASM_SEC_TYPE :payload type_sec⟧⟩
+  ⟨let :name func_sec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec func_sec :val 1⟩
+  ⟨vec_push :vec func_sec :val 0⟩
+  ⟨call :fn emit_section :args ⟦:out expected :sec_id WASM_SEC_FUNC :payload func_sec⟧⟩
+  ⟨let :name exp_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec exp_sec :val 1⟩
+  ⟨call :fn emit_export_func :args ⟦:out exp_sec :name b"f" :func_idx 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out expected :sec_id WASM_SEC_EXPORT :payload exp_sec⟧⟩
+  ⟨let :name body :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨vec_push :vec body :val WASM_OP_I32_CONST⟩
+  ⟨call :fn emit_sleb128 :args ⟦:out body :val 15⟧⟩
+  ⟨vec_push :vec body :val WASM_OP_END⟩
+  ⟨let :name code_sec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨vec_push :vec code_sec :val 1⟩
+  ⟨call :fn emit_func_body :args ⟦:out code_sec :body body⟧⟩
+  ⟨call :fn emit_section :args ⟦:out expected :sec_id WASM_SEC_CODE :payload code_sec⟧⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨call :fn vec_eq :args ⟦:a ⟨get :val r :field wasm⟩ :b expected⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_invalid_inputs :body ⦃
+  ⟨let :name r1 :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"10 / 0"⟧⟩⟩
+  ⟨let :name r2 :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"12 + abc"⟧⟩⟩
+  ⟨let :name r3 :type BuildRes :val ⟨call :fn compile_bin_expr :args ⟦:src b"1 + 2 + 3"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩ ⟨∧ ⟨¬ ⟨get :val r2 :field ok⟩⟩ ⟨¬ ⟨get :val r3 :field ok⟩⟩⟩⟩
+⦄ :expect true⟩

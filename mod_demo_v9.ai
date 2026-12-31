@@ -1,0 +1,29 @@
+⟨import :path b"std_bytes.ai"⟩
+; Intentional duplicate import to verify automatic deduplication
+⟨import :path b"std_bytes.ai"⟩
+
+⟨fn :name classify_tok :params ⟦(src Bytes) (off i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≥ off ⟨bytes_len :buf src⟩⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx off⟩⟩
+  ⟨cond :cases ⟦
+    (⟨call :fn is_ws :args ⟦:ch ch⟧⟩ 1)
+    (⟨call :fn bytes_starts_with :args ⟦:src src :offset off :prefix b"fn"⟧⟩ 2)
+    (⟨call :fn is_digit :args ⟦:ch ch⟧⟩ 3)
+    (⟨call :fn is_alpha :args ⟦:ch ch⟧⟩ 4)
+  ⟧ :else ⟨match :val ch :cases ⟦
+    ('(' 10)
+    (')' 11)
+  ⟧ :else -1⟩⟩
+⦄⟩
+
+⟨test :name test_mod_demo :body ⦃
+  ⟨∧
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 0⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 1⟧⟩ 2⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 4⟧⟩ 3⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 5⟧⟩ 4⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 6⟧⟩ 10⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 7⟧⟩ 11⟩
+    ⟨≡ ⟨call :fn classify_tok :args ⟦:src b" fn 9a()" :off 8⟧⟩ 0⟩
+  ⟩
+⦄ :expect true⟩

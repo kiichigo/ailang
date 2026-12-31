@@ -1,0 +1,98 @@
+; Phase 8 benchmark: keyword lexer & token joiner
+
+⟨struct :name Tok :fields ⟦(kind i32) (text Bytes) (num i32)⟧⟩
+
+⟨fn :name lex_kw :params ⟦(src Bytes)⟧ :ret List<Tok> :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name out :type List<Tok> :val ⟨list_new :elem Tok :cap 16⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨∨ ⟨≡ ch ' '⟩ ⟨∨ ⟨≡ ch '\t'⟩ ⟨∨ ⟨≡ ch '\n'⟩ ⟨≡ ch '\r'⟩⟩⟩⟩ :then ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨≡ ch ';'⟩ :then ⦃
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\n'⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨≡ ch '('⟩ :then ⦃
+      ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 1 :text b"(" :num 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨≡ ch ')'⟩ :then ⦃
+      ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 2 :text b")" :num 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ :then ⦃
+      ⟨let :name start :type i32 :val i⟩
+      ⟨let :name acc :type i32 :val 0⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨∧ ⟨≥ ⟨bytes_get :buf src :idx i⟩ '0'⟩ ⟨≤ ⟨bytes_get :buf src :idx i⟩ '9'⟩⟩⟩ :body ⦃
+        ⟨≔ :var acc :val ⟨+ ⟨* acc 10⟩ ⟨- ⟨bytes_get :buf src :idx i⟩ '0'⟩⟩⟩
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 3 :text ⟨bytes_slice :buf src :start start :len ⟨- i start⟩⟩ :num acc⟧⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨∨ ⟨∧ ⟨≥ ch 'a'⟩ ⟨≤ ch 'z'⟩⟩ ⟨≡ ch '_'⟩⟩ :then ⦃
+      ⟨let :name start :type i32 :val i⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨∨ ⟨∧ ⟨≥ ⟨bytes_get :buf src :idx i⟩ 'a'⟩ ⟨≤ ⟨bytes_get :buf src :idx i⟩ 'z'⟩⟩ ⟨≡ ⟨bytes_get :buf src :idx i⟩ '_'⟩⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨let :name txt :type Bytes :val ⟨bytes_slice :buf src :start start :len ⟨- i start⟩⟩⟩
+      ⟨let :name k :type i32 :val ⟨cond :cases ⟦(⟨bytes_eq :a txt :b b"fn"⟩ 10) (⟨bytes_eq :a txt :b b"let"⟩ 11) (⟨bytes_eq :a txt :b b"struct"⟩ 12)⟧ :else 4⟩⟩
+      ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind k :text txt :num 0⟧⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 99 :text ⟨bytes_slice :buf src :start i :len 1⟩ :num ch⟧⟩⟩
+    ⟨return :val out⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name count_keywords :params ⟦(tokens List<Tok>)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list tokens⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name cnt :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name k :type i32 :val ⟨get :val ⟨list_get :list tokens :idx i⟩ :field kind⟩⟩
+    ⟨when :cond ⟨∧ ⟨≥ k 10⟩ ⟨≤ k 12⟩⟩ :then ⦃
+      ⟨≔ :var cnt :val ⟨+ cnt 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  cnt
+⦄⟩
+
+⟨fn :name join_token_texts :params ⟦(tokens List<Tok>)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list tokens⟩⟩
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨> i 0⟩ :then ⦃
+      ⟨vec_push :vec v :val ' '⟩
+    ⦄⟩
+    ⟨vec_push_bytes :vec v :src ⟨get :val ⟨list_get :list tokens :idx i⟩ :field text⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨vec_to_bytes :vec v⟩
+⦄⟩
+
+⟨test :name test_kw_lex_basic :body ⦃
+  ⟨let :name toks :type List<Tok> :val ⟨call :fn lex_kw :args ⟦:src b"fn add (let x 10) ; note\nstruct pair"⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list toks⟩⟩
+  ⟨let :name kw :type i32 :val ⟨call :fn count_keywords :args ⟦:tokens toks⟧⟩⟩
+  ⟨let :name joined :type Bytes :val ⟨call :fn join_token_texts :args ⟦:tokens toks⟧⟩⟩
+  ⟨∧ ⟨≡ n 9⟩ ⟨∧ ⟨≡ kw 3⟩ ⟨bytes_eq :a joined :b b"fn add ( let x 10 ) struct pair"⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_kw_lex_invalid :body ⦃
+  ⟨let :name toks :type List<Tok> :val ⟨call :fn lex_kw :args ⟦:src b"let ok @ 99"⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list toks⟩⟩
+  ⟨let :name last :type Tok :val ⟨list_get :list toks :idx ⟨- n 1⟩⟩⟩
+  ⟨∧ ⟨≡ n 3⟩ ⟨∧ ⟨≡ ⟨get :val last :field kind⟩ 99⟩ ⟨bytes_eq :a ⟨get :val last :field text⟩ :b b"@"⟩⟩⟩
+⦄ :expect true⟩

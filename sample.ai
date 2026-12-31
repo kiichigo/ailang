@@ -1,0 +1,8 @@
+(fn fib ((n i32)) i32
+  (if (<= n 1)
+      n
+      (+ (fib (- n 1)) (fib (- n 2)))))
+
+(fn safe_clamp ((x i32) (lo i32) (hi i32)) i32
+  (let clamped_lo i32 (if (< x lo) lo x)
+    (if (> clamped_lo hi) hi clamped_lo)))

@@ -1,0 +1,74 @@
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name EvalRes :fields ⟦(ok bool) (val i32)⟧⟩
+
+⟨fn :name eval_rpn_safe :params ⟦(src Bytes)⟧ :ret EvalRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name stack :type List<i32> :val ⟨list_new :elem i32 :cap 16⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨call :fn is_ws :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨let :name r :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src src :offset i⟧⟩⟩
+    ⟨when :cond ⟨get :val r :field ok⟩ :then ⦃
+      ⟨list_push :list stack :val ⟨get :val r :field val⟩⟩
+      ⟨≔ :var i :val ⟨get :val r :field next⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨let :name is_op :type bool :val
+      ⟨match :val ch :cases ⟦('+' true) ('-' true) ('*' true) ('/' true)⟧ :else false⟩⟩
+    ⟨when :cond ⟨¬ is_op⟩
+          :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+    ⟨when :cond ⟨< ⟨list_len :list stack⟩ 2⟩
+          :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+    ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+    ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+    ⟨when :cond ⟨∧ ⟨≡ ch '/'⟩ ⟨≡ b 0⟩⟩
+          :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+    ⟨let :name res :type i32 :val
+      ⟨match :val ch :cases ⟦
+        ('+' ⟨+ a b⟩)
+        ('-' ⟨- a b⟩)
+        ('*' ⟨* a b⟩)
+        ('/' ⟨/ a b⟩)
+      ⟧ :else 0⟩⟩
+    ⟨list_push :list stack :val res⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨if :cond ⟨≡ ⟨list_len :list stack⟩ 1⟩
+      :then ⟨new :type EvalRes :fields ⟦:ok true :val ⟨list_pop :list stack⟩⟧⟩
+      :else ⟨new :type EvalRes :fields ⟦:ok false :val 0⟧⟩⟩
+⦄⟩
+
+⟨test :name test_rpn_neg_one :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"2 3 -"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ -1⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rpn_complex :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"10 3 - 20 4 / +"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 12⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rpn_div_zero :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"5 0 /"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rpn_underflow :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"3 +"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rpn_unknown :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"2 3 ?"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rpn_leftover :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_rpn_safe :args ⟦:src b"1 2"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩

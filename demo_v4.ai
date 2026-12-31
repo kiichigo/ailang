@@ -1,0 +1,38 @@
+; Phase 4.1 Demo: struct LexState + b"..." Bytes literal + `when` + mini digit/op scanner
+⟨struct :name LexState :fields ⟦(pos i32) (num_count i32) (op_count i32)⟧⟩
+
+⟨fn :name is_digit :params ⟦(ch i32)⟧ :ret bool :effects pure :body
+  ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩⟩
+
+⟨fn :name scan_expr :params ⟦(src Bytes)⟧ :ret LexState :effects mem :body ⦃
+  ⟨let :name st :type LexState :val ⟨new :type LexState :fields ⟦:pos 0 :num_count 0 :op_count 0⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨while :cond ⟨< ⟨get :val st :field pos⟩ n⟩ :body ⦃
+    ⟨let :name p :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨let :name c :type i32 :val ⟨bytes_get :buf src :idx p⟩⟩
+    ⟨if :cond ⟨call :fn is_digit :args ⟦:ch c⟧⟩
+      :then ⦃
+        ⟨while :cond ⟨∧ ⟨< ⟨get :val st :field pos⟩ n⟩
+                        ⟨call :fn is_digit :args ⟦:ch ⟨bytes_get :buf src :idx ⟨get :val st :field pos⟩⟩⟧⟩⟩
+               :body ⦃
+          ⟨set :val st :field pos :to ⟨+ ⟨get :val st :field pos⟩ 1⟩⟩
+        ⦄⟩
+        ⟨set :val st :field num_count :to ⟨+ ⟨get :val st :field num_count⟩ 1⟩⟩
+      ⦄
+      :else ⦃
+        ⟨when :cond ⟨∨ ⟨≡ c '+'⟩ ⟨≡ c '-'⟩⟩
+              :then ⟨set :val st :field op_count :to ⟨+ ⟨get :val st :field op_count⟩ 1⟩⟩⟩
+        ⟨set :val st :field pos :to ⟨+ p 1⟩⟩
+      ⦄⟩
+  ⦄⟩
+  st
+⦄⟩
+
+⟨test :name test_scan_expr :body ⦃
+  ⟨let :name st :type LexState :val ⟨call :fn scan_expr :args ⟦:src b"12+34-5"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val st :field num_count⟩ 3⟩ ⟨≡ ⟨get :val st :field op_count⟩ 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_arith_shift :body
+  ⟨≡ ⟨>>s -8 1⟩ -4⟩
+  :expect true⟩

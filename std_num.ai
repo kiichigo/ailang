@@ -1,0 +1,119 @@
+; AI-Lang Standard Library: std_num.ai
+; Reusable pure integer helpers and decimal parsing.
+
+⟨import :path b"std_bytes.ai"⟩
+
+⟨struct :name ParseRes :fields ⟦(ok bool) (val i32) (next i32)⟧⟩
+
+⟨fn :name abs_i32 :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< x 0⟩ :then ⟨- 0 x⟩ :else x⟩
+⦄⟩
+
+⟨fn :name min_i32 :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name max_i32 :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨> a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name clamp_i32 :params ⟦(x i32) (lo i32) (hi i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨call :fn min_i32 :args ⟦:a ⟨call :fn max_i32 :args ⟦:a x :b lo⟧⟩ :b hi⟧⟩
+⦄⟩
+
+⟨fn :name parse_u32_at :params ⟦(src Bytes) (offset i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name first :type i32 :val ⟨bytes_get :buf src :idx offset⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn is_digit :args ⟦:ch first⟧⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name i :type i32 :val offset⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn is_digit :args ⟦:ch ch⟧⟩⟩ :then ⟨break⟩⟩
+    ⟨≔ :var acc :val ⟨+ ⟨* acc 10⟩ ⟨- ch '0'⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨fn :name parse_u32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name first :type i32 :val ⟨bytes_get :buf src :idx offset⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn is_digit :args ⟦:ch first⟧⟩⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name i :type i32 :val offset⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn is_digit :args ⟦:ch ch⟧⟩⟩ :then ⟨break⟩⟩
+    ⟨≔ :var acc :val ⟨+ ⟨* acc 10⟩ ⟨- ch '0'⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨new :type ParseRes :fields ⟦:ok true :val acc :next i⟧⟩
+⦄⟩
+
+⟨fn :name parse_i32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name neg :type bool :val false⟩
+  ⟨let :name start :type i32 :val offset⟩
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx start⟩ '-'⟩ :then ⦃
+    ⟨≔ :var neg :val true⟩
+    ⟨≔ :var start :val ⟨+ start 1⟩⟩
+  ⦄⟩
+  ⟨let :name r :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src src :offset start⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val r :field ok⟩⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name v :type i32 :val ⟨get :val r :field val⟩⟩
+  ⟨new :type ParseRes :fields ⟦:ok true :val ⟨if :cond neg :then ⟨- 0 v⟩ :else v⟩ :next ⟨get :val r :field next⟩⟧⟩
+⦄⟩
+
+⟨test :name test_std_num_math :body ⦃
+  ⟨∧
+    ⟨≡ ⟨call :fn abs_i32 :args ⟦:x -42⟧⟩ 42⟩
+    ⟨≡ ⟨call :fn min_i32 :args ⟦:a 3 :b 9⟧⟩ 3⟩
+    ⟨≡ ⟨call :fn max_i32 :args ⟦:a 3 :b 9⟧⟩ 9⟩
+    ⟨≡ ⟨call :fn clamp_i32 :args ⟦:x 15 :lo 0 :hi 10⟧⟩ 10⟩
+    ⟨≡ ⟨call :fn clamp_i32 :args ⟦:x -3 :lo 0 :hi 10⟧⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_num_parse :body ⦃
+  ⟨∧
+    ⟨≡ ⟨call :fn parse_u32_at :args ⟦:src b"x=1234;" :offset 2⟧⟩ 1234⟩
+    ⟨≡ ⟨call :fn parse_u32_at :args ⟦:src b"abc" :offset 0⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn parse_u32_at :args ⟦:src b"42" :offset 5⟧⟩ -1⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_num_parse_res :body ⦃
+  ⟨let :name r1 :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src b"123+4" :offset 0⟧⟩⟩
+  ⟨let :name r2 :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src b"abc" :offset 0⟧⟩⟩
+  ⟨∧
+    ⟨get :val r1 :field ok⟩
+    ⟨≡ ⟨get :val r1 :field val⟩ 123⟩
+    ⟨≡ ⟨get :val r1 :field next⟩ 3⟩
+    ⟨¬ ⟨get :val r2 :field ok⟩⟩
+    ⟨≡ ⟨get :val r2 :field next⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_num_parse_i32_res :body ⦃
+  ⟨let :name r1 :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src b"-42+1" :offset 0⟧⟩⟩
+  ⟨let :name r2 :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src b"17)" :offset 0⟧⟩⟩
+  ⟨let :name r3 :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src b"-x" :offset 0⟧⟩⟩
+  ⟨∧
+    ⟨get :val r1 :field ok⟩
+    ⟨≡ ⟨get :val r1 :field val⟩ -42⟩
+    ⟨≡ ⟨get :val r1 :field next⟩ 3⟩
+    ⟨get :val r2 :field ok⟩
+    ⟨≡ ⟨get :val r2 :field val⟩ 17⟩
+    ⟨≡ ⟨get :val r2 :field next⟩ 2⟩
+    ⟨¬ ⟨get :val r3 :field ok⟩⟩
+    ⟨≡ ⟨get :val r3 :field next⟩ 0⟩
+  ⟩
+⦄ :expect true⟩

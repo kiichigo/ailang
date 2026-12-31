@@ -1,0 +1,92 @@
+
+
+⟨struct :name Tok :fields ⟦(kind i32) (val i32)⟧⟩
+
+⟨fn :name lex_sexpr :params ⟦(src Bytes)⟧ :ret List<Tok> :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name out :type List<Tok> :val ⟨list_new :elem Tok :cap 16⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨cond :cases ⟦
+      (⟨∨ ⟨∨ ⟨≡ ch ' '⟩ ⟨≡ ch '\t'⟩⟩ ⟨∨ ⟨≡ ch '\n'⟩ ⟨≡ ch '\r'⟩⟩⟩
+       ⦃
+         ⟨≔ :var i :val ⟨+ i 1⟩⟩
+         ⟨continue⟩
+       ⦄)
+      (⟨≡ ch ';'⟩
+       ⦃
+         ⟨≔ :var i :val ⟨+ i 1⟩⟩
+         ⟨while :cond ⟨< i n⟩ :body ⦃
+           ⟨let :name c :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+           ⟨≔ :var i :val ⟨+ i 1⟩⟩
+           ⟨when :cond ⟨≡ c '\n'⟩ :then ⟨break⟩⟩
+         ⦄⟩
+         ⟨continue⟩
+       ⦄)
+      (⟨≡ ch '('⟩
+       ⦃
+         ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 1 :val '('⟧⟩⟩
+         ⟨≔ :var i :val ⟨+ i 1⟩⟩
+       ⦄)
+      (⟨≡ ch ')'⟩
+       ⦃
+         ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 2 :val ')'⟧⟩⟩
+         ⟨≔ :var i :val ⟨+ i 1⟩⟩
+       ⦄)
+      (⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩
+       ⦃
+         ⟨let :name acc :type i32 :val 0⟩
+         ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨∧ ⟨≥ ⟨bytes_get :buf src :idx i⟩ '0'⟩ ⟨≤ ⟨bytes_get :buf src :idx i⟩ '9'⟩⟩⟩ :body ⦃
+           ⟨≔ :var acc :val ⟨+ ⟨* acc 10⟩ ⟨- ⟨bytes_get :buf src :idx i⟩ '0'⟩⟩⟩
+           ⟨≔ :var i :val ⟨+ i 1⟩⟩
+         ⦄⟩
+         ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 3 :val acc⟧⟩⟩
+       ⦄)
+      (⟨∧ ⟨≥ ch 'a'⟩ ⟨≤ ch 'z'⟩⟩
+       ⦃
+         ⟨let :name start :type i32 :val i⟩
+         ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨∧ ⟨≥ ⟨bytes_get :buf src :idx i⟩ 'a'⟩ ⟨≤ ⟨bytes_get :buf src :idx i⟩ 'z'⟩⟩⟩ :body ⦃
+           ⟨≔ :var i :val ⟨+ i 1⟩⟩
+         ⦄⟩
+         ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 4 :val ⟨- i start⟩⟧⟩⟩
+       ⦄)
+    ⟧ :else ⦃
+      ⟨list_push :list out :val ⟨new :type Tok :fields ⟦:kind 99 :val ch⟧⟩⟩
+      ⟨return :val out⟩
+    ⦄⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨test :name test_sexpr_basic :body ⦃
+  ⟨let :name toks :type List<Tok> :val ⟨call :fn lex_sexpr :args ⟦:src b"(add 12 foo) ; comment\n(sub 3)"⟧⟩⟩
+  ⟨let :name ok :type bool :val ⟨≡ ⟨list_len :list toks⟩ 9⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field kind⟩ 1⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field val⟩ '('⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 1⟩ :field kind⟩ 4⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 1⟩ :field val⟩ 3⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 2⟩ :field kind⟩ 3⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 2⟩ :field val⟩ 12⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 3⟩ :field kind⟩ 4⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 3⟩ :field val⟩ 3⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 4⟩ :field kind⟩ 2⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 4⟩ :field val⟩ ')'⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 5⟩ :field kind⟩ 1⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 5⟩ :field val⟩ '('⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 6⟩ :field kind⟩ 4⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 6⟩ :field val⟩ 3⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 7⟩ :field kind⟩ 3⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 7⟩ :field val⟩ 3⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 8⟩ :field kind⟩ 2⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 8⟩ :field val⟩ ')'⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ok
+⦄ :expect true⟩
+
+⟨test :name test_sexpr_invalid :body ⦃
+  ⟨let :name toks :type List<Tok> :val ⟨call :fn lex_sexpr :args ⟦:src b"(ok 7 @ 99)"⟧⟩⟩
+  ⟨let :name ok :type bool :val ⟨≡ ⟨list_len :list toks⟩ 4⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field kind⟩ 1⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field val⟩ '('⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 1⟩ :field kind⟩ 4⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 1⟩ :field val⟩ 2⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 2⟩ :field kind⟩ 3⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 2⟩ :field val⟩ 7⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 3⟩ :field kind⟩ 99⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 3⟩ :field val⟩ '@'⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ok
+⦄ :expect true⟩
+
+⟨test :name test_sexpr_comment_eof :body ⦃
+  ⟨let :name toks :type List<Tok> :val ⟨call :fn lex_sexpr :args ⟦:src b"  \t\r\n42 ; trailing eof comment"⟧⟩⟩
+  ⟨let :name ok :type bool :val ⟨≡ ⟨list_len :list toks⟩ 1⟩⟩
+  ⟨when :cond ⟨¬ ⟨∧ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field kind⟩ 3⟩ ⟨≡ ⟨get :val ⟨list_get :list toks :idx 0⟩ :field val⟩ 42⟩⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+  ok
+⦄ :expect true⟩

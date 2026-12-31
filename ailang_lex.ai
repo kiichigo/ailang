@@ -1,0 +1,176 @@
+; Stage 0 Self-Hosting Milestone #1: ailang_lex.ai
+; A lexer for AI-Lang itself, written in AI-Lang, importing std_num.ai (and std_bytes.ai).
+
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name AiTok :fields ⟦(kind i32) (start i32) (len i32) (ival i32)⟧⟩
+
+; Classify 3-byte UTF-8 delimiter/operator starting at offset i (returns 0 if unknown)
+⟨fn :name classify_utf8_3 :params ⟦(src Bytes) (i i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨> ⟨+ i 3⟩ ⟨bytes_len :buf src⟩⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name b0 :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+  ⟨let :name b1 :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩⟩
+  ⟨let :name b2 :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 2⟩⟩⟩
+  ⟨when :cond ⟨≠ b0 0xe2⟩ :then ⟨return :val 0⟩⟩
+  ⟨cond :cases ⟦
+    (⟨≡ b1 0x9f⟩ ⟨match :val b2 :cases ⟦
+      (0xa8 1) ; ⟨
+      (0xa9 2) ; ⟩
+      (0xa6 3) ; ⟦
+      (0xa7 4) ; ⟧
+    ⟧ :else 0⟩)
+    (⟨≡ b1 0xa6⟩ ⟨match :val b2 :cases ⟦
+      (0x83 5) ; ⦃
+      (0x84 6) ; ⦄
+    ⟧ :else 0⟩)
+    (⟨≡ b1 0x89⟩ ⟨match :val b2 :cases ⟦
+      (0xa1 15) ; ≡
+      (0xa0 15) ; ≠
+      (0xa4 15) ; ≤
+      (0xa5 15) ; ≥
+      (0x94 15) ; ≔
+    ⟧ :else 0⟩)
+    (⟨≡ b1 0x88⟩ ⟨match :val b2 :cases ⟦
+      (0xa7 15) ; ∧
+      (0xa8 15) ; ∨
+    ⟧ :else 0⟩)
+  ⟧ :else 0⟩
+⦄⟩
+
+⟨fn :name lex_ailang :params ⟦(src Bytes)⟧ :ret List<AiTok> :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name toks :type List<AiTok> :val ⟨list_new :elem AiTok :cap 16⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ; Skip whitespace
+    ⟨when :cond ⟨call :fn is_ws :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Skip ; comments to newline
+    ⟨when :cond ⟨≡ ch ';'⟩ :then ⦃
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\n'⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; 3-byte UTF-8 delimiters & math operators
+    ⟨let :name u3 :type i32 :val ⟨call :fn classify_utf8_3 :args ⟦:src src :i i⟧⟩⟩
+    ⟨when :cond ⟨≠ u3 0⟩ :then ⦃
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind u3 :start i :len 3 :ival 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 3⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; 2-byte UTF-8 ¬ (0xc2 0xac)
+    ⟨when :cond ⟨∧ ⟨≡ ch 0xc2⟩ ⟨≤ ⟨+ i 2⟩ n⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩ 0xac⟩⟩ :then ⦃
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 15 :start i :len 2 :ival 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 2⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Parens
+    ⟨when :cond ⟨≡ ch '('⟩ :then ⦃
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 7 :start i :len 1 :ival 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨≡ ch ')'⟩ :then ⦃
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 8 :start i :len 1 :ival 0⟧⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Label :ident
+    ⟨when :cond ⟨≡ ch ':'⟩ :then ⦃
+      ⟨let :name s :type i32 :val i⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ident_cont :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 10 :start s :len ⟨- i s⟩ :ival 0⟧⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Byte-string literal b"..."
+    ⟨when :cond ⟨∧ ⟨≡ ch 'b'⟩ ⟨≤ ⟨+ i 2⟩ n⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩ '\"'⟩⟩ :then ⦃
+      ⟨let :name s :type i32 :val i⟩
+      ⟨≔ :var i :val ⟨+ i 2⟩⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\"'⟩⟩ :body ⦃
+        ⟨if :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ '\\'⟩
+            :then ⟨≔ :var i :val ⟨+ i 2⟩⟩
+            :else ⟨≔ :var i :val ⟨+ i 1⟩⟩⟩
+      ⦄⟩
+      ⟨when :cond ⟨< i n⟩ :then ⟨≔ :var i :val ⟨+ i 1⟩⟩⟩
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 13 :start s :len ⟨- i s⟩ :ival 0⟧⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Unsigned integer literal via std_num.ai parse_u32_res (single scan)
+    ⟨when :cond ⟨call :fn is_digit :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨let :name r :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src src :offset i⟧⟩⟩
+      ⟨let :name nxt :type i32 :val ⟨get :val r :field next⟩⟩
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 12 :start i :len ⟨- nxt i⟩ :ival ⟨get :val r :field val⟩⟧⟩⟩
+      ⟨≔ :var i :val nxt⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Identifier / keyword
+    ⟨when :cond ⟨∨ ⟨call :fn is_alpha :args ⟦:ch ch⟧⟩ ⟨≡ ch '_'⟩⟩ :then ⦃
+      ⟨let :name s :type i32 :val i⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ident_cont :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind 11 :start s :len ⟨- i s⟩ :ival 0⟧⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ; Single-byte ASCII operators / unknown fallback
+    ⟨let :name opk :type i32 :val ⟨match :val ch :cases ⟦
+      ('+' 16) ('-' 16) ('*' 16) ('/' 16) ('%' 16)
+      ('<' 16) ('>' 16) ('&' 16) ('|' 16)
+    ⟧ :else 99⟩⟩
+    ⟨list_push :list toks :val ⟨new :type AiTok :fields ⟦:kind opk :start i :len 1 :ival ch⟧⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  toks
+⦄⟩
+
+⟨test :name test_lex_ailang_basic :body ⦃
+  ; Build bytes for: (fn :x 42) with UTF-8 ⟨ ⟩
+  ⟨let :name src :type Bytes :val ⟨bytes_new :len 16⟩⟩
+  ⟨bytes_set :buf src :idx 0 :val 0xe2⟩
+  ⟨bytes_set :buf src :idx 1 :val 0x9f⟩
+  ⟨bytes_set :buf src :idx 2 :val 0xa8⟩ ; ⟨
+  ⟨bytes_set :buf src :idx 3 :val 'f'⟩
+  ⟨bytes_set :buf src :idx 4 :val 'n'⟩
+  ⟨bytes_set :buf src :idx 5 :val ' '⟩
+  ⟨bytes_set :buf src :idx 6 :val ':'⟩
+  ⟨bytes_set :buf src :idx 7 :val 'x'⟩
+  ⟨bytes_set :buf src :idx 8 :val ' '⟩
+  ⟨bytes_set :buf src :idx 9 :val '4'⟩
+  ⟨bytes_set :buf src :idx 10 :val '2'⟩
+  ⟨bytes_set :buf src :idx 11 :val ' '⟩
+  ⟨bytes_set :buf src :idx 12 :val 0xe2⟩
+  ⟨bytes_set :buf src :idx 13 :val 0x9f⟩
+  ⟨bytes_set :buf src :idx 14 :val 0xa9⟩ ; ⟩
+  ⟨bytes_set :buf src :idx 15 :val '\n'⟩
+  ⟨let :name ts :type List<AiTok> :val ⟨call :fn lex_ailang :args ⟦:src src⟧⟩⟩
+  ⟨∧
+    ⟨≡ ⟨list_len :list ts⟩ 5⟩
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 0⟩ :field kind⟩ 1⟩  ; ⟨
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 1⟩ :field kind⟩ 11⟩ ; fn
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 2⟩ :field kind⟩ 10⟩ ; :x
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 3⟩ :field kind⟩ 12⟩ ; 42
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 3⟩ :field ival⟩ 42⟩
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 4⟩ :field kind⟩ 2⟩  ; ⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_lex_ailang_bytes_and_comment :body ⦃
+  ⟨let :name ts :type List<AiTok> :val ⟨call :fn lex_ailang :args ⟦:src b"; hi\n(b\"ok\" + 7)\n"⟧⟩⟩
+  ⟨∧
+    ⟨≡ ⟨list_len :list ts⟩ 5⟩
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 0⟩ :field kind⟩ 7⟩  ; (
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 1⟩ :field kind⟩ 13⟩ ; b"ok"
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 1⟩ :field len⟩ 5⟩
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 2⟩ :field kind⟩ 16⟩ ; +
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 3⟩ :field ival⟩ 7⟩
+    ⟨≡ ⟨get :val ⟨list_get :list ts :idx 4⟩ :field kind⟩ 8⟩  ; )
+  ⟩
+⦄ :expect true⟩

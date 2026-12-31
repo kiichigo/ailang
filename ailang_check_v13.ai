@@ -1,0 +1,61 @@
+⟨import :path b"ailang_lex.ai"⟩
+
+⟨struct :name CheckRes :fields ⟦(ok bool) (top_forms i32)⟧⟩
+
+⟨fn :name check_delims :params ⟦(src Bytes)⟧ :ret CheckRes :effects mem :body ⦃
+  ⟨let :name toks :type List<AiTok> :val ⟨call :fn lex_ailang :args ⟦:src src⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list toks⟩⟩
+  ⟨let :name stack :type List<i32> :val ⟨list_new :elem i32 :cap 16⟩⟩
+  ⟨let :name top_forms :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name tok :type AiTok :val ⟨list_get :list toks :idx i⟩⟩
+    ⟨let :name k :type i32 :val ⟨get :val tok :field kind⟩⟩
+    ⟨when :cond ⟨≡ k 99⟩ :then ⟨return :val ⟨new :type CheckRes :fields ⟦:ok false :top_forms 0⟧⟩⟩⟩
+    ⟨cond :cases ⟦
+      (⟨∨ ⟨≡ k 1⟩ ⟨≡ k 3⟩ ⟨≡ k 5⟩ ⟨≡ k 7⟩⟩
+        ⟨list_push :list stack :val k⟩)
+      (⟨∨ ⟨≡ k 2⟩ ⟨≡ k 4⟩ ⟨≡ k 6⟩ ⟨≡ k 8⟩⟩ ⦃
+        ⟨when :cond ⟨≡ ⟨list_len :list stack⟩ 0⟩ :then ⟨return :val ⟨new :type CheckRes :fields ⟦:ok false :top_forms 0⟧⟩⟩⟩
+        ⟨let :name top :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨when :cond ⟨≠ ⟨+ top 1⟩ k⟩ :then ⟨return :val ⟨new :type CheckRes :fields ⟦:ok false :top_forms 0⟧⟩⟩⟩
+        ⟨when :cond ⟨≡ ⟨list_len :list stack⟩ 0⟩ :then ⟨≔ :var top_forms :val ⟨+ top_forms 1⟩⟩⟩
+      ⦄)
+    ⟧ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨if :cond ⟨≡ ⟨list_len :list stack⟩ 0⟩
+      :then ⟨new :type CheckRes :fields ⟦:ok true :top_forms top_forms⟧⟩
+      :else ⟨new :type CheckRes :fields ⟦:ok false :top_forms 0⟧⟩⟩
+⦄⟩
+
+⟨test :name test_check_delims_valid_two :body ⦃
+  ⟨let :name r :type CheckRes :val ⟨call :fn check_delims :args ⟦:src b"(a (b 1)) (c 2)"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field top_forms⟩ 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_check_delims_mismatch :body ⦃
+  ⟨let :name r :type CheckRes :val ⟨call :fn check_delims :args ⟦:src b"(a 1"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field top_forms⟩ 0⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_check_delims_utf8_angle :body ⦃
+  ; ⟨a 1⟩ as UTF-8 bytes: e2 9f a8 'a' ' ' '1' e2 9f a9
+  ⟨let :name buf :type Bytes :val ⟨bytes_new :len 9⟩⟩
+  ⟨bytes_set :buf buf :idx 0 :val 0xe2⟩
+  ⟨bytes_set :buf buf :idx 1 :val 0x9f⟩
+  ⟨bytes_set :buf buf :idx 2 :val 0xa8⟩
+  ⟨bytes_set :buf buf :idx 3 :val 'a'⟩
+  ⟨bytes_set :buf buf :idx 4 :val ' '⟩
+  ⟨bytes_set :buf buf :idx 5 :val '1'⟩
+  ⟨bytes_set :buf buf :idx 6 :val 0xe2⟩
+  ⟨bytes_set :buf buf :idx 7 :val 0x9f⟩
+  ⟨bytes_set :buf buf :idx 8 :val 0xa9⟩
+  ⟨let :name r :type CheckRes :val ⟨call :fn check_delims :args ⟦:src buf⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field top_forms⟩ 1⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_check_delims_unknown :body ⦃
+  ⟨let :name r :type CheckRes :val ⟨call :fn check_delims :args ⟦:src b"(a $)"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field top_forms⟩ 0⟩⟩
+⦄ :expect true⟩

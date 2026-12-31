@@ -1,0 +1,100 @@
+⟨import :path b"std_wasm.ai"⟩
+
+
+⟨fn :name classify_section :params ⟦(sec_id i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨match :val sec_id :cases ⟦
+    (WASM_SEC_TYPE 100)
+    (WASM_SEC_FUNC 200)
+    (WASM_SEC_EXPORT 300)
+    (WASM_SEC_CODE 400)
+    (WASM_EXPORT_FUNC 900)
+  ⟧ :else -1⟩
+⦄⟩
+
+⟨fn :name build_add_wasm :params ⟦⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out out⟧⟩
+
+  ; Type section (1): 1 type (i32, i32) -> (i32)
+  ⟨let :name type_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out type_sec :val 1⟧⟩
+  ⟨vec_push :vec type_sec :val 0x60⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out type_sec :val 2⟧⟩
+  ⟨vec_push :vec type_sec :val WASM_VAL_I32⟩
+  ⟨vec_push :vec type_sec :val WASM_VAL_I32⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out type_sec :val 1⟧⟩
+  ⟨vec_push :vec type_sec :val WASM_VAL_I32⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_TYPE :payload type_sec⟧⟩
+
+  ; Function section (3): 1 function using type index 0
+  ⟨let :name func_sec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out func_sec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out func_sec :val 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_FUNC :payload func_sec⟧⟩
+
+  ; Export section (7): 1 export "add" (kind 0x00, func index 0x00)
+  ⟨let :name exp_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨let :name exp_name :type Bytes :val b"add"⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out exp_sec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out exp_sec :val ⟨bytes_len :buf exp_name⟩⟧⟩
+  ⟨call :fn vec_append_bytes :args ⟦:out exp_sec :src exp_name⟧⟩
+  ⟨vec_push :vec exp_sec :val WASM_EXPORT_FUNC⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out exp_sec :val 0⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_EXPORT :payload exp_sec⟧⟩
+
+  ; Code section (10): 1 body (0 locals, local.get 0, local.get 1, i32.add, end)
+  ⟨let :name code_sec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨let :name body :type Bytes :val b"\x00\x20\x00\x20\x01\x6a\x0b"⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out code_sec :val 1⟧⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out code_sec :val ⟨bytes_len :buf body⟩⟧⟩
+  ⟨call :fn vec_append_bytes :args ⟦:out code_sec :src body⟧⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_CODE :payload code_sec⟧⟩
+
+  out
+⦄⟩
+
+⟨test :name test_build_add_wasm_structure :body ⦃
+  ⟨let :name w :type ByteVec :val ⟨call :fn build_add_wasm :args ⟦⟧⟩⟩
+  ⟨let :name ok_len :type bool :val ⟨≡ ⟨vec_len :vec w⟩ 41⟩⟩
+  ⟨let :name ok_hdr :type bool :val
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 0⟩ 0x00⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 1⟩ 'a'⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 2⟩ 's'⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 3⟩ 'm'⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 4⟩ 0x01⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 5⟩ 0x00⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 6⟩ 0x00⟩
+       ⟨≡ ⟨vec_get :vec w :idx 7⟩ 0x00⟩⟩⟩⟩⟩⟩⟩⟩⟩
+  ⟨let :name ok_sec :type bool :val
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 8⟩ WASM_SEC_TYPE⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 17⟩ WASM_SEC_FUNC⟩
+    ⟨∧ ⟨≡ ⟨vec_get :vec w :idx 21⟩ WASM_SEC_EXPORT⟩
+       ⟨≡ ⟨vec_get :vec w :idx 30⟩ WASM_SEC_CODE⟩⟩⟩⟩⟩
+  ⟨∧ ok_len ⟨∧ ok_hdr ok_sec⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_const_and_match_section_id :body ⦃
+  ⟨let :name r1 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id WASM_SEC_TYPE⟧⟩⟩
+  ⟨let :name r2 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id WASM_SEC_FUNC⟧⟩⟩
+  ⟨let :name r3 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id WASM_SEC_EXPORT⟧⟩⟩
+  ⟨let :name r4 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id WASM_SEC_CODE⟧⟩⟩
+  ⟨let :name r5 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id WASM_EXPORT_FUNC⟧⟩⟩
+  ⟨let :name r6 :type i32 :val ⟨call :fn classify_section :args ⟦:sec_id 99⟧⟩⟩
+  ⟨∧ ⟨≡ r1 100⟩
+  ⟨∧ ⟨≡ r2 200⟩
+  ⟨∧ ⟨≡ r3 300⟩
+  ⟨∧ ⟨≡ r4 400⟩
+  ⟨∧ ⟨≡ r5 900⟩
+     ⟨≡ r6 -1⟩⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_utf8_bytes_literal_angles :body ⦃
+  ⟨let :name s :type Bytes :val b"⟨⟩"⟩
+  ⟨∧ ⟨≡ ⟨bytes_len :buf s⟩ 6⟩
+  ⟨∧ ⟨≡ ⟨bytes_get :buf s :idx 0⟩ 0xe2⟩
+  ⟨∧ ⟨≡ ⟨bytes_get :buf s :idx 1⟩ 0x9f⟩
+  ⟨∧ ⟨≡ ⟨bytes_get :buf s :idx 2⟩ 0xa8⟩
+  ⟨∧ ⟨≡ ⟨bytes_get :buf s :idx 3⟩ 0xe2⟩
+  ⟨∧ ⟨≡ ⟨bytes_get :buf s :idx 4⟩ 0x9f⟩
+     ⟨≡ ⟨bytes_get :buf s :idx 5⟩ 0xa9⟩⟩⟩⟩⟩⟩⟩
+⦄ :expect true⟩

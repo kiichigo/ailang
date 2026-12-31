@@ -1,0 +1,33 @@
+
+
+⟨fn :name sum_skip_even_stop_at :params ⟦(limit i32) (stop i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i limit⟩ :body ⦃
+    ⟨let :name cur :type i32 :val i⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ cur stop⟩ ⟨break⟩)
+      (⟨≡ ⟨% cur 2⟩ 0⟩ ⟨continue⟩)
+    ⟧ :else unit⟩
+    ⟨≔ :var acc :val ⟨+ acc cur⟩⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨fn :name find_first_digit :params ⟦(src Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ :then ⟨return :val i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨test :name test_ctrl_flow :body ⦃
+  ⟨∧ ⟨≡ ⟨call :fn find_first_digit :args ⟦:src b"abc7def"⟧⟩ 3⟩
+   ⟨∧ ⟨≡ ⟨call :fn find_first_digit :args ⟦:src b"xyz"⟧⟩ -1⟩
+      ⟨≡ ⟨call :fn sum_skip_even_stop_at :args ⟦:limit 20 :stop 7⟧⟩ 9⟩⟩⟩
+⦄ :expect true⟩

@@ -1,0 +1,127 @@
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name Insn :fields ⟦(op i32) (arg i32)⟧⟩
+
+⟨fn :name assemble_rpn :params ⟦(src Bytes)⟧ :ret List<Insn> :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name out :type List<Insn> :val ⟨list_new :elem Insn :cap 16⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨call :fn is_ws :args ⟦:ch ch⟧⟩ :then ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨when :cond ⟨≡ ch ';'⟩ :then ⦃
+      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\n'⟩⟩ :body ⦃
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨continue⟩
+    ⦄⟩
+    ⟨let :name start :type i32 :val i⟩
+    ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨¬ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩⟩ :body ⦃
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+    ⟨let :name tlen :type i32 :val ⟨- i start⟩⟩
+    ⟨if :cond ⟨call :fn is_digit :args ⟦:ch ch⟧⟩
+      :then ⦃
+        ⟨let :name val :type i32 :val ⟨call :fn parse_u32_at :args ⟦:src src :offset start⟧⟩⟩
+        ⟨list_push :list out :val ⟨new :type Insn :fields ⟦:op 1 :arg val⟧⟩⟩
+      ⦄
+      :else ⦃
+        ⟨let :name tok :type Bytes :val ⟨bytes_slice :buf src :start start :len tlen⟩⟩
+        ⟨let :name op :type i32 :val ⟨cond :cases ⟦
+          (⟨bytes_eq :a tok :b b"add"⟩ 2)
+          (⟨bytes_eq :a tok :b b"sub"⟩ 3)
+          (⟨bytes_eq :a tok :b b"mul"⟩ 4)
+          (⟨bytes_eq :a tok :b b"dup"⟩ 5)
+        ⟧ :else 99⟩⟩
+        ⟨list_push :list out :val ⟨new :type Insn :fields ⟦:op op :arg 0⟧⟩⟩
+        ⟨when :cond ⟨≡ op 99⟩ :then ⟨return :val out⟩⟩
+      ⦄⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name exec_rpn :params ⟦(prog List<Insn>)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list prog⟩⟩
+  ⟨let :name stk :type List<i32> :val ⟨list_new :elem i32 :cap 16⟩⟩
+  ⟨let :name sp :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name insn :type Insn :val ⟨list_get :list prog :idx i⟩⟩
+    ⟨let :name op :type i32 :val ⟨get :val insn :field op⟩⟩
+    ⟨let :name arg :type i32 :val ⟨get :val insn :field arg⟩⟩
+    ⟨match :val op :cases ⟦
+      (1 ⦃
+        ⟨if :cond ⟨< sp ⟨list_len :list stk⟩⟩
+          :then ⟨list_set :list stk :idx sp :val arg⟩
+          :else ⟨list_push :list stk :val arg⟩⟩
+        ⟨≔ :var sp :val ⟨+ sp 1⟩⟩
+      ⦄)
+      (2 ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val -1⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_get :list stk :idx ⟨- sp 2⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_get :list stk :idx ⟨- sp 1⟩⟩⟩
+        ⟨list_set :list stk :idx ⟨- sp 2⟩ :val ⟨+ a b⟩⟩
+        ⟨≔ :var sp :val ⟨- sp 1⟩⟩
+      ⦄)
+      (3 ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val -1⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_get :list stk :idx ⟨- sp 2⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_get :list stk :idx ⟨- sp 1⟩⟩⟩
+        ⟨list_set :list stk :idx ⟨- sp 2⟩ :val ⟨- a b⟩⟩
+        ⟨≔ :var sp :val ⟨- sp 1⟩⟩
+      ⦄)
+      (4 ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val -1⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_get :list stk :idx ⟨- sp 2⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_get :list stk :idx ⟨- sp 1⟩⟩⟩
+        ⟨list_set :list stk :idx ⟨- sp 2⟩ :val ⟨* a b⟩⟩
+        ⟨≔ :var sp :val ⟨- sp 1⟩⟩
+      ⦄)
+      (5 ⦃
+        ⟨when :cond ⟨< sp 1⟩ :then ⟨return :val -1⟩⟩
+        ⟨let :name top :type i32 :val ⟨list_get :list stk :idx ⟨- sp 1⟩⟩⟩
+        ⟨if :cond ⟨< sp ⟨list_len :list stk⟩⟩
+          :then ⟨list_set :list stk :idx sp :val top⟩
+          :else ⟨list_push :list stk :val top⟩⟩
+        ⟨≔ :var sp :val ⟨+ sp 1⟩⟩
+      ⦄)
+    ⟧ :else ⟨return :val -1⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨if :cond ⟨≡ sp 0⟩ :then -1 :else ⟨list_get :list stk :idx ⟨- sp 1⟩⟩⟩
+⦄⟩
+
+⟨fn :name disasm_rpn :params ⟦(prog List<Insn>)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list prog⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨> i 0⟩ :then ⟨vec_push :vec out :val ' '⟩⟩
+    ⟨let :name insn :type Insn :val ⟨list_get :list prog :idx i⟩⟩
+    ⟨let :name op :type i32 :val ⟨get :val insn :field op⟩⟩
+    ⟨let :name name :type Bytes :val ⟨match :val op :cases ⟦
+      (1 b"push")
+      (2 b"add")
+      (3 b"sub")
+      (4 b"mul")
+      (5 b"dup")
+    ⟧ :else b"?"⟩⟩
+    ⟨vec_push_bytes :vec out :src name⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨vec_to_bytes :vec out⟩
+⦄⟩
+
+⟨test :name test_rpn_exec :body ⦃
+  ⟨call :fn exec_rpn :args ⟦:prog ⟨call :fn assemble_rpn :args ⟦:src b"3 4 add 2 mul dup sub ; note\n"⟧⟩⟧⟩
+⦄ :expect 0⟩
+
+⟨test :name test_rpn_exec_and_disasm :body ⦃
+  ⟨let :name prog :type List<Insn> :val ⟨call :fn assemble_rpn :args ⟦:src b"10 3 sub 5 mul"⟧⟩⟩
+  ⟨let :name val :type i32 :val ⟨call :fn exec_rpn :args ⟦:prog prog⟧⟩⟩
+  ⟨let :name dis :type Bytes :val ⟨call :fn disasm_rpn :args ⟦:prog prog⟧⟩⟩
+  ⟨∧ ⟨≡ val 35⟩ ⟨bytes_eq :a dis :b b"push push sub push mul"⟩⟩
+⦄ :expect true⟩

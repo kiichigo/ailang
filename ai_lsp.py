@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+AI-Native Language Server (CLI/JSON interface) using compiler_v17.
+Supports:
+- `symbols <file.ai>` (fn, struct, test)
+- `slice <file.ai> <symbol>` (returns source + callee signatures + referenced struct defs + callers)
+- `upsert <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (pass `-` to read snippet from stdin)
+- `test <file.ai> <out.wasm>`
+"""
+
+import json
+import os
+import subprocess
+import sys
+from typing import Any, Dict, List, Set
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import compiler_v17 as comp
+
+
+def unwrap_type_name(ty: str) -> str:
+    while ty.startswith('List<') and ty.endswith('>'):
+        ty = ty[5:-1]
+    return ty
+
+
+def collect_refs(node: Any, calls_out: Set[str], structs_out: Set[str], known_structs: Set[str]):
+    if isinstance(node, comp.Atom):
+        if node.kind == 'IDENT':
+            base = unwrap_type_name(node.value)
+            if base in known_structs:
+                structs_out.add(base)
+        return
+    if isinstance(node, comp.Form):
+        if node.kind == 'ANGLE' and node.items:
+            head = node.items[0]
+            if isinstance(head, comp.Atom) and head.kind == 'IDENT' and head.value == 'call':
+                for i in range(1, len(node.items) - 1, 2):
+                    k, v = node.items[i], node.items[i + 1]
+                    if isinstance(k, comp.Atom) and k.value == ':fn' and isinstance(v, comp.Atom):
+                        calls_out.add(v.value)
+        for it in node.items:
+            collect_refs(it, calls_out, structs_out, known_structs)
+
+
+def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
+    tokens = comp.tokenize(src)
+    forms = comp.parse_forms(tokens)
+
+    # First collect all struct names
+    known_structs: Set[str] = set()
+    for form in forms:
+        if isinstance(form, comp.Form) and form.items and form.items[0].value == 'struct':
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':name', ':fields'])
+            known_structs.add(args[':name'].value)
+
+    line_starts = [0]
+    for idx, ch in enumerate(src):
+        if ch == '\n':
+            line_starts.append(idx + 1)
+
+    def offset(line: int, col: int) -> int:
+        return line_starts[line - 1] + (col - 1)
+
+    res = []
+    n = len(src)
+    for form in forms:
+        start_off = offset(form.line, form.col)
+        depth = 0
+        i = start_off
+        while i < n:
+            c = src[i]
+            if c == "'":
+                # Skip char literal (including escaped)
+                i += 2 if (i + 1 < n and src[i + 1] == '\\') else 1
+                while i < n and src[i] != "'":
+                    i += 1
+                i += 1
+                continue
+            elif c == 'b' and i + 1 < n and src[i + 1] == '"':
+                # Skip b"..." literal
+                i += 2
+                while i < n and src[i] != '"':
+                    if src[i] == '\\':
+                        i += 2
+                    else:
+                        i += 1
+                i += 1
+                continue
+            elif c == ';':
+                while i < n and src[i] != '\n':
+                    i += 1
+                continue
+            elif c in ('⟨', '⟦', '⦃', '('):
+                depth += 1
+            elif c in ('⟩', '⟧', '⦄', ')'):
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        end_off = i
+        head = form.items[0].value
+        if head == 'fn':
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col,
+                                             [':name', ':params', ':ret', ':effects', ':body'])
+            name = args[':name'].value
+            params = [(p.items[0].value, p.items[1].value) for p in args[':params'].items]
+            ret = args[':ret'].value
+            eff = args[':effects'].value
+            calls: Set[str] = set()
+            structs_used: Set[str] = set()
+            for _, pt in params:
+                base_pt = unwrap_type_name(pt)
+                if base_pt in known_structs:
+                    structs_used.add(base_pt)
+            base_ret = unwrap_type_name(ret)
+            if base_ret in known_structs:
+                structs_used.add(base_ret)
+            collect_refs(args[':body'], calls, structs_used, known_structs)
+            res.append({
+                "kind": "fn",
+                "name": name,
+                "params": params,
+                "ret": ret,
+                "effects": eff,
+                "calls": sorted(calls),
+                "structs": sorted(structs_used),
+                "start": start_off,
+                "end": end_off,
+                "text": src[start_off:end_off],
+            })
+        elif head == 'struct':
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':name', ':fields'])
+            name = args[':name'].value
+            fields = [(f.items[0].value, f.items[1].value) for f in args[':fields'].items]
+            res.append({
+                "kind": "struct",
+                "name": name,
+                "fields": fields,
+                "calls": [],
+                "structs": [],
+                "start": start_off,
+                "end": end_off,
+                "text": src[start_off:end_off],
+            })
+        elif head == 'const':
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':name', ':type', ':val'])
+            cval = args[':val'].value
+            res.append({
+                "kind": "const",
+                "name": args[':name'].value,
+                "type": args[':type'].value,
+                "val": cval,
+                "calls": [],
+                "structs": [],
+                "start": start_off,
+                "end": end_off,
+                "text": src[start_off:end_off],
+            })
+        elif head == 'import':
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':path'])
+            path_str = args[':path'].value.decode('ascii')
+            res.append({
+                "kind": "import",
+                "name": path_str,
+                "calls": [],
+                "structs": [],
+                "start": start_off,
+                "end": end_off,
+                "text": src[start_off:end_off],
+            })
+        else:
+            args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':name', ':body', ':expect'])
+            name = args[':name'].value
+            calls = set()
+            structs_used = set()
+            collect_refs(args[':body'], calls, structs_used, known_structs)
+            res.append({
+                "kind": "test",
+                "name": name,
+                "calls": sorted(calls),
+                "structs": sorted(structs_used),
+                "start": start_off,
+                "end": end_off,
+                "text": src[start_off:end_off],
+            })
+    return res
+
+
+def run_wasm_tests(wasm_path: str, test_names: List[str]) -> Dict[str, Any]:
+    if not test_names:
+        return {"all_passed": True, "results": []}
+    js = """
+const fs = require('fs');
+const wasmPath = process.argv[1];
+const tests = JSON.parse(process.argv[2]);
+WebAssembly.instantiate(fs.readFileSync(wasmPath)).then(({instance}) => {
+  const results = [];
+  let allPassed = true;
+  for (const t of tests) {
+    try {
+      const ok = instance.exports['__test__' + t]() === 1;
+      if (ok) {
+        results.push({name: t, passed: true});
+      } else {
+        let detail = {name: t, passed: false};
+        if (instance.exports['__test_val__' + t] && instance.exports['__test_exp__' + t]) {
+          detail.actual = instance.exports['__test_val__' + t]();
+          detail.expected = instance.exports['__test_exp__' + t]();
+        }
+        results.push(detail);
+        allPassed = false;
+      }
+    } catch (e) {
+      results.push({name: t, passed: false, trap: e.message});
+      allPassed = false;
+    }
+  }
+  console.log(JSON.stringify({all_passed: allPassed, results}));
+});
+"""
+    proc = subprocess.run(
+        ['node', '-e', js, wasm_path, json.dumps(test_names)],
+        capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        return {"all_passed": False, "error": proc.stderr.strip()}
+    return json.loads(proc.stdout.strip())
+
+
+def collect_spans_with_imports(path: str, seen: set = None, is_root: bool = True, label: str = None):
+    if seen is None:
+        seen = set()
+    real = os.path.realpath(path)
+    if real in seen or not os.path.isfile(real):
+        return []
+    seen.add(real)
+    with open(real, 'r', encoding='utf-8') as f:
+        src = f.read()
+    cur_dir = os.path.dirname(real)
+    items = extract_top_level_spans(src)
+    out = []
+    for it in items:
+        if it["kind"] == "import":
+            if is_root:
+                out.append(it)
+            imp_path = os.path.join(cur_dir, it["name"])
+            out.extend(collect_spans_with_imports(imp_path, seen, is_root=False, label=it["name"]))
+            continue
+        if not is_root and it["kind"] == "test":
+            continue
+        entry = dict(it)
+        if not is_root and label:
+            entry["from"] = label
+        out.append(entry)
+    return out
+
+
+def cmd_symbols(path: str):
+    items = collect_spans_with_imports(path)
+    summary = [
+        {k: v for k, v in it.items() if k not in ('start', 'end', 'text')}
+        for it in items
+    ]
+    print(json.dumps({"ok": True, "symbols": summary}, ensure_ascii=False, indent=2))
+
+
+def cmd_slice(path: str, sym_name: str):
+    items = collect_spans_with_imports(path)
+    fns_by_name = {it["name"]: it for it in items if it["kind"] == "fn"}
+    structs_by_name = {it["name"]: it for it in items if it["kind"] == "struct"}
+    consts_by_name = {it["name"]: it for it in items if it["kind"] == "const"}
+    tests_by_name = {it["name"]: it for it in items if it["kind"] == "test"}
+
+    target = fns_by_name.get(sym_name) or structs_by_name.get(sym_name) or consts_by_name.get(sym_name) or tests_by_name.get(sym_name)
+    if not target:
+        print(json.dumps({"ok": False, "error": f"Symbol '{sym_name}' not found"}))
+        sys.exit(1)
+
+    callee_sigs = [
+        {**{"name": fns_by_name[c]["name"], "params": fns_by_name[c]["params"],
+            "ret": fns_by_name[c]["ret"], "effects": fns_by_name[c]["effects"]},
+         **({"from": fns_by_name[c]["from"]} if "from" in fns_by_name[c] else {})}
+        for c in target.get("calls", []) if c in fns_by_name
+    ]
+    import re as _re
+    ref_structs = set(target.get("structs", []))
+    for tok in _re.findall(r'[A-Za-z_][A-Za-z0-9_]*', target.get("text", "")):
+        if tok in structs_by_name:
+            ref_structs.add(tok)
+    struct_defs = [
+        {**{"name": structs_by_name[s]["name"], "fields": structs_by_name[s]["fields"]},
+         **({"from": structs_by_name[s]["from"]} if "from" in structs_by_name[s] else {})}
+        for s in sorted(ref_structs) if s in structs_by_name
+    ]
+    callers = [it["name"] for it in items if sym_name in it.get("calls", []) or sym_name in it.get("structs", [])]
+    print(json.dumps({
+        "ok": True,
+        "target": target["name"],
+        "kind": target["kind"],
+        "source": target["text"],
+        "callee_signatures": callee_sigs,
+        "struct_definitions": struct_defs,
+        "callers": callers,
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_tests: bool = True):
+    if os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            src = f.read()
+    else:
+        src = ""
+    if snippet_path == '-':
+        snippet = sys.stdin.read().strip()
+    else:
+        with open(snippet_path, 'r', encoding='utf-8') as f:
+            snippet = f.read().strip()
+
+    try:
+        snip_items = extract_top_level_spans(snippet)
+        if len(snip_items) != 1 or snip_items[0]["name"] != sym_name:
+            print(json.dumps({
+                "ok": False,
+                "error": {"code": "E_SNIPPET_MISMATCH",
+                          "message": f"Snippet must define exactly one symbol named '{sym_name}'"}
+            }))
+            sys.exit(1)
+    except comp.CompileError as e:
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+
+    snip_kind = snip_items[0]["kind"]
+    items = extract_top_level_spans(src)
+    by_key = {(it["kind"], it["name"]): it for it in items}
+    if (snip_kind, sym_name) in by_key:
+        it = by_key[(snip_kind, sym_name)]
+        new_src = src[:it["start"]] + snippet + src[it["end"]:]
+        action = "replaced"
+    else:
+        new_src = (src.rstrip() + "\n\n" + snippet + "\n") if src.strip() else (snippet + "\n")
+        action = "inserted"
+
+    try:
+        wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(wasm_out, 'wb') as f:
+        f.write(wasm)
+    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    if not test_res.get("all_passed", False):
+        print(json.dumps({
+            "ok": False,
+            "committed": False,
+            "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"},
+            "tests": test_res
+        }, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(new_src)
+
+    print(json.dumps({
+        "ok": True,
+        "action": action,
+        "symbol": sym_name,
+        "kind": snip_kind,
+        "committed": True,
+        "wasm_bytes": len(wasm),
+        "tests": test_res,
+    }, ensure_ascii=False))
+
+
+def cmd_check(path: str):
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    try:
+        wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
+    except comp.CompileError as e:
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "wasm_bytes": len(wasm), "test_count": len(test_names), "tests": test_names}, ensure_ascii=False))
+
+
+def cmd_test(path: str, wasm_out: str):
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    try:
+        wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
+    except comp.CompileError as e:
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+    with open(wasm_out, 'wb') as f:
+        f.write(wasm)
+    test_res = run_wasm_tests(wasm_out, test_names)
+    print(json.dumps({"ok": test_res.get("all_passed", False), "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+
+
+def cmd_delete(path: str, sym_name: str, wasm_out: str):
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    items = extract_top_level_spans(src)
+    matches = [it for it in items if it["name"] == sym_name]
+    if not matches:
+        print(json.dumps({"ok": False, "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}))
+        sys.exit(1)
+    it = matches[0]
+    new_src = (src[:it["start"]].rstrip() + "\n\n" + src[it["end"]:].lstrip()).strip() + "\n"
+    try:
+        wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+    with open(wasm_out, 'wb') as f:
+        f.write(wasm)
+    test_res = run_wasm_tests(wasm_out, test_names)
+    if not test_res.get("all_passed", False):
+        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        sys.exit(1)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(new_src)
+    print(json.dumps({"ok": True, "action": "deleted", "symbol": sym_name, "committed": True, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'symbols':
+        cmd_symbols(sys.argv[2])
+    elif cmd == 'slice':
+        cmd_slice(sys.argv[2], sys.argv[3])
+    elif cmd == 'upsert':
+        args = [a for a in sys.argv[2:] if a != '--no-test']
+        do_test = '--no-test' not in sys.argv[2:]
+        cmd_upsert(args[0], args[1], args[2], args[3], run_tests=do_test)
+    elif cmd == 'delete':
+        cmd_delete(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif cmd == 'check':
+        cmd_check(sys.argv[2])
+    elif cmd == 'test':
+        cmd_test(sys.argv[2], sys.argv[3])
+    else:
+        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|delete|test] ...", file=sys.stderr)
+        sys.exit(1)

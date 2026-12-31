@@ -1,0 +1,116 @@
+; Phase 5: Mini-Lexer returning List<Token>
+; Token kinds: 1=INT, 2=PLUS('+'), 3=MINUS('-'), 4=MUL('*'), 5=DIV('/')
+⟨struct :name Token :fields ⟦(kind i32) (val i32) (pos i32)⟧⟩
+
+⟨fn :name is_digit :params ⟦(ch i32)⟧ :ret bool :effects pure :body
+  ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩⟩
+
+⟨fn :name is_space :params ⟦(ch i32)⟧ :ret bool :effects pure :body
+  ⟨∨ ⟨≡ ch ' '⟩ ⟨∨ ⟨≡ ch '\t'⟩ ⟨≡ ch '\n'⟩⟩⟩⟩
+
+⟨fn :name tokenize_expr :params ⟦(src Bytes)⟧ :ret List<Token> :effects mem :body ⦃
+  ⟨let :name out :type List<Token> :val ⟨list_new :elem Token :cap 4⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name c :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨if :cond ⟨call :fn is_space :args ⟦:ch c⟧⟩
+      :then ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      :else ⟨if :cond ⟨call :fn is_digit :args ⟦:ch c⟧⟩
+        :then ⦃
+          ⟨let :name start :type i32 :val i⟩
+          ⟨let :name num :type i32 :val 0⟩
+          ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_digit :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩
+                 :body ⦃
+            ⟨≔ :var num :val ⟨+ ⟨* num 10⟩ ⟨- ⟨bytes_get :buf src :idx i⟩ '0'⟩⟩⟩
+            ⟨≔ :var i :val ⟨+ i 1⟩⟩
+          ⦄⟩
+          ⟨list_push :list out :val ⟨new :type Token :fields ⟦:kind 1 :val num :pos start⟧⟩⟩
+        ⦄
+        :else ⦃
+          ⟨let :name kind :type i32 :val 0⟩
+          ⟨when :cond ⟨≡ c '+'⟩ :then ⟨≔ :var kind :val 2⟩⟩
+          ⟨when :cond ⟨≡ c '-'⟩ :then ⟨≔ :var kind :val 3⟩⟩
+          ⟨when :cond ⟨≡ c '*'⟩ :then ⟨≔ :var kind :val 4⟩⟩
+          ⟨when :cond ⟨≡ c '/'⟩ :then ⟨≔ :var kind :val 5⟩⟩
+          ⟨when :cond ⟨≠ kind 0⟩
+                :then ⟨list_push :list out :val ⟨new :type Token :fields ⟦:kind kind :val 0 :pos i⟧⟩⟩⟩
+          ⟨≔ :var i :val ⟨+ i 1⟩⟩
+        ⦄⟩⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨test :name test_tokenize_expr :body ⦃
+  ⟨let :name toks :type List<Token> :val ⟨call :fn tokenize_expr :args ⟦:src b"12 + 340 * 2 - 5"⟧⟩⟩
+  ⟨let :name t0 :type Token :val ⟨list_get :list toks :idx 0⟩⟩
+  ⟨let :name t2 :type Token :val ⟨list_get :list toks :idx 2⟩⟩
+  ⟨let :name t3 :type Token :val ⟨list_get :list toks :idx 3⟩⟩
+  ⟨let :name t6 :type Token :val ⟨list_get :list toks :idx 6⟩⟩
+  ⟨∧ ⟨≡ ⟨list_len :list toks⟩ 7⟩
+     ⟨∧ ⟨≡ ⟨get :val t0 :field val⟩ 12⟩
+        ⟨∧ ⟨≡ ⟨get :val t2 :field val⟩ 340⟩
+           ⟨∧ ⟨≡ ⟨get :val t3 :field kind⟩ 4⟩
+              ⟨≡ ⟨get :val t6 :field val⟩ 5⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_list_grow :body ⦃
+  ⟨let :name xs :type List<i32> :val ⟨list_new :elem i32 :cap 2⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 20⟩ :body ⦃
+    ⟨list_push :list xs :val ⟨* i i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨list_set :list xs :idx 10 :val 999⟩
+  ⟨∧ ⟨≡ ⟨list_len :list xs⟩ 20⟩
+     ⟨∧ ⟨≡ ⟨list_get :list xs :idx 10⟩ 999⟩
+        ⟨≡ ⟨list_get :list xs :idx 19⟩ 361⟩⟩⟩
+⦄ :expect true⟩
+
+⟨fn :name eval_tokens :params ⟦(tokens List<Token>)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list tokens⟩⟩
+  ⟨if :cond ⟨≡ n 0⟩
+    :then 0
+    :else ⦃
+      ⟨let :name result :type i32 :val 0⟩
+      ⟨let :name pending_op :type i32 :val 2⟩
+      ⟨let :name first_tok :type Token :val ⟨list_get :list tokens :idx 0⟩⟩
+      ⟨let :name term :type i32 :val ⟨get :val first_tok :field val⟩⟩
+      ⟨let :name i :type i32 :val 1⟩
+      ⟨while :cond ⟨< ⟨+ i 1⟩ n⟩ :body ⦃
+        ⟨let :name op_tok :type Token :val ⟨list_get :list tokens :idx i⟩⟩
+        ⟨let :name rhs_tok :type Token :val ⟨list_get :list tokens :idx ⟨+ i 1⟩⟩⟩
+        ⟨let :name op :type i32 :val ⟨get :val op_tok :field kind⟩⟩
+        ⟨let :name rhs :type i32 :val ⟨get :val rhs_tok :field val⟩⟩
+        ⟨if :cond ⟨≡ op 4⟩
+          :then ⟨≔ :var term :val ⟨* term rhs⟩⟩
+          :else ⟨if :cond ⟨≡ op 5⟩
+            :then ⟨≔ :var term :val ⟨/ term rhs⟩⟩
+            :else ⦃
+              ⟨if :cond ⟨≡ pending_op 2⟩
+                :then ⟨≔ :var result :val ⟨+ result term⟩⟩
+                :else ⟨≔ :var result :val ⟨- result term⟩⟩⟩
+              ⟨≔ :var pending_op :val op⟩
+              ⟨≔ :var term :val rhs⟩
+            ⦄⟩⟩
+        ⟨≔ :var i :val ⟨+ i 2⟩⟩
+      ⦄⟩
+      ⟨if :cond ⟨≡ pending_op 2⟩
+        :then ⟨≔ :var result :val ⟨+ result term⟩⟩
+        :else ⟨≔ :var result :val ⟨- result term⟩⟩⟩
+      result
+    ⦄⟩
+⦄⟩
+
+⟨fn :name eval_expr :params ⟦(src Bytes)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name tokens :type List<Token> :val ⟨call :fn tokenize_expr :args ⟦:src src⟧⟩⟩
+  ⟨call :fn eval_tokens :args ⟦:tokens tokens⟧⟩
+⦄⟩
+
+⟨test :name test_eval_prec1 :body ⦃
+  ⟨call :fn eval_expr :args ⟦:src b"12 + 340 * 2 - 5"⟧⟩
+⦄ :expect 687⟩
+
+⟨test :name test_eval_prec2 :body ⦃
+  ⟨call :fn eval_expr :args ⟦:src b"10 - 2 * 3 + 8 / 2"⟧⟩
+⦄ :expect 8⟩

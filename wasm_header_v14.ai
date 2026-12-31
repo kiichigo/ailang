@@ -1,0 +1,99 @@
+⟨import :path b"std_bytes.ai"⟩
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name SecInfo :fields ⟦(ok bool) (id i32) (payload_start i32) (payload_len i32) (next i32)⟧⟩
+
+⟨fn :name has_wasm_magic :params ⟦(buf Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨call :fn bytes_starts_with :args ⟦:src buf :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩
+⦄⟩
+
+⟨fn :name read_uleb32 :params ⟦(buf Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+  ⟨let :name len :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset len⟩⟩ :then
+    ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name pos :type i32 :val offset⟩
+  ⟨let :name val :type i32 :val 0⟩
+  ⟨let :name shift :type i32 :val 0⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨≥ pos len⟩ :then
+      ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+    ⟨when :cond ⟨> shift 28⟩ :then
+      ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf buf :idx pos⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨≔ :var val :val ⟨| val ⟨<< ⟨& b 0b0111_1111⟩ shift⟩⟩⟩
+    ⟨when :cond ⟨≡ ⟨& b 0b1000_0000⟩ 0⟩ :then
+      ⟨return :val ⟨new :type ParseRes :fields ⟦:ok true :val val :next pos⟧⟩⟩⟩
+    ⟨≔ :var shift :val ⟨+ shift 7⟩⟩
+  ⦄⟩
+⦄⟩
+
+⟨fn :name read_section :params ⟦(buf Bytes) (offset i32)⟧ :ret SecInfo :effects mem :body ⦃
+  ⟨let :name len :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset len⟩⟩ :then
+    ⟨return :val ⟨new :type SecInfo :fields ⟦:ok false :id 0 :payload_start 0 :payload_len 0 :next offset⟧⟩⟩⟩
+  ⟨let :name id :type i32 :val ⟨bytes_get :buf buf :idx offset⟩⟩
+  ⟨let :name plen_res :type ParseRes :val ⟨call :fn read_uleb32 :args ⟦:buf buf :offset ⟨+ offset 1⟩⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val plen_res :field ok⟩⟩ :then
+    ⟨return :val ⟨new :type SecInfo :fields ⟦:ok false :id 0 :payload_start 0 :payload_len 0 :next offset⟧⟩⟩⟩
+  ⟨let :name payload_start :type i32 :val ⟨get :val plen_res :field next⟩⟩
+  ⟨let :name payload_len :type i32 :val ⟨get :val plen_res :field val⟩⟩
+  ⟨let :name end_pos :type i32 :val ⟨+ payload_start payload_len⟩⟩
+  ⟨when :cond ⟨∨ ⟨< payload_len 0⟩ ⟨< end_pos payload_start⟩ ⟨> end_pos len⟩⟩ :then
+    ⟨return :val ⟨new :type SecInfo :fields ⟦:ok false :id 0 :payload_start 0 :payload_len 0 :next offset⟧⟩⟩⟩
+  ⟨new :type SecInfo :fields ⟦:ok true :id id :payload_start payload_start :payload_len payload_len :next end_pos⟧⟩
+⦄⟩
+
+⟨fn :name count_sections :params ⟦(buf Bytes)⟧ :ret i32 :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn has_wasm_magic :args ⟦:buf buf⟧⟩⟩ :then
+    ⟨return :val -1⟩⟩
+  ⟨let :name len :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨let :name pos :type i32 :val 8⟩
+  ⟨let :name count :type i32 :val 0⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨≡ pos len⟩ :then
+      ⟨return :val count⟩⟩
+    ⟨let :name sec :type SecInfo :val ⟨call :fn read_section :args ⟦:buf buf :offset pos⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val sec :field ok⟩⟩ :then
+      ⟨return :val -1⟩⟩
+    ⟨≔ :var pos :val ⟨get :val sec :field next⟩⟩
+    ⟨≔ :var count :val ⟨+ count 1⟩⟩
+  ⦄⟩
+⦄⟩
+
+⟨test :name test_magic_ok_and_bad :body ⦃
+  ⟨let :name good :type bool :val ⟨call :fn has_wasm_magic :args ⟦:buf b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
+  ⟨let :name bad_magic :type bool :val ⟨call :fn has_wasm_magic :args ⟦:buf b"\x00bsm\x01\x00\x00\x00"⟧⟩⟩
+  ⟨let :name bad_ver :type bool :val ⟨call :fn has_wasm_magic :args ⟦:buf b"\x00asm\x02\x00\x00\x00"⟧⟩⟩
+  ⟨let :name short :type bool :val ⟨call :fn has_wasm_magic :args ⟦:buf b"\x00asm\x01\x00"⟧⟩⟩
+  ⟨∧ good ⟨¬ bad_magic⟩ ⟨¬ bad_ver⟩ ⟨¬ short⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_empty_module :body ⦃
+  ⟨≡ ⟨call :fn count_sections :args ⟦:buf b"\x00asm\x01\x00\x00\x00"⟧⟩ 0⟩
+⦄ :expect true⟩
+
+⟨test :name test_single_section :body ⦃
+  ; header (8) + Type section id=0x01, len=0x04, payload=4 bytes
+  ⟨let :name mod :type Bytes :val b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00"⟩
+  ⟨let :name sec :type SecInfo :val ⟨call :fn read_section :args ⟦:buf mod :offset 8⟧⟩⟩
+  ⟨∧
+    ⟨≡ ⟨call :fn count_sections :args ⟦:buf mod⟧⟩ 1⟩
+    ⟨get :val sec :field ok⟩
+    ⟨≡ ⟨get :val sec :field id⟩ 1⟩
+    ⟨≡ ⟨get :val sec :field payload_start⟩ 10⟩
+    ⟨≡ ⟨get :val sec :field payload_len⟩ 4⟩
+    ⟨≡ ⟨get :val sec :field next⟩ 14⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_multi_section :body ⦃
+  ; header (8) + Type(0x01, len 4) + Function(0x03, len 2) + Export(0x07, len 5)
+  ⟨let :name mod :type Bytes :val b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x05\x01\x01f\x00\x00"⟩
+  ⟨≡ ⟨call :fn count_sections :args ⟦:buf mod⟧⟩ 3⟩
+⦄ :expect true⟩
+
+⟨test :name test_truncated_section :body ⦃
+  ; header (8) + Type section declaring len=0x10 but only 2 payload bytes present
+  ⟨let :name mod :type Bytes :val b"\x00asm\x01\x00\x00\x00\x01\x10\x01\x60"⟩
+  ⟨≡ ⟨call :fn count_sections :args ⟦:buf mod⟧⟩ -1⟩
+⦄ :expect true⟩

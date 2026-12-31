@@ -1,0 +1,12 @@
+⟨test :name test_stack :body ⦃
+  ⟨let :name xs :type List<i32> :val ⟨list_new :elem i32 :cap 2⟩⟩
+  ⟨list_push :list xs :val 10⟩
+  ⟨list_push :list xs :val 20⟩
+  ⟨list_push :list xs :val 30⟩
+  ⟨let :name p1 :type i32 :val ⟨list_pop :list xs⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨list_pop :list xs⟩⟩
+  ⟨let :name len_after_pop :type i32 :val ⟨list_len :list xs⟩⟩
+  ⟨list_clear :list xs⟩
+  ⟨let :name len_after_clear :type i32 :val ⟨list_len :list xs⟩⟩
+  ⟨∧ ⟨≡ p1 30⟩ ⟨≡ p2 20⟩ ⟨≡ len_after_pop 1⟩ ⟨≡ len_after_clear 0⟩⟩
+⦄ :expect true⟩

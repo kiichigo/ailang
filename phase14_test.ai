@@ -1,0 +1,57 @@
+; Phase 14 tests: \xNN hex escapes in b"...", ⟨loop :body ...⟩ (⊥ when no break, Unit when break), malformed decimal rejection
+
+⟨import :path b"std_bytes.ai"⟩
+
+; Infinite loop with no break -> type ⊥, so no dummy trailing return value needed!
+⟨fn :name decode_uleb_loop :params ⟦(buf Bytes) (offset i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨let :name pos :type i32 :val offset⟩
+  ⟨let :name shift :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨∨ ⟨< pos 0⟩ ⟨≥ pos n⟩⟩ :then ⟨return :val -1⟩⟩
+    ⟨when :cond ⟨> shift 28⟩ :then ⟨return :val -2⟩⟩
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf buf :idx pos⟩⟩
+    ⟨≔ :var acc :val ⟨| acc ⟨<< ⟨& b 0b0111_1111⟩ shift⟩⟩⟩
+    ⟨when :cond ⟨≡ ⟨& b 0b1000_0000⟩ 0⟩ :then ⟨return :val acc⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨≔ :var shift :val ⟨+ shift 7⟩⟩
+  ⦄⟩
+⦄⟩
+
+; Loop with break -> type Unit, returns accumulated value after loop
+⟨fn :name sum_until_zero :params ⟦(buf Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name sum :type i32 :val 0⟩
+  ⟨loop :body ⦃
+    ⟨when :cond ⟨≥ i n⟩ :then ⟨break⟩⟩
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf buf :idx i⟩⟩
+    ⟨when :cond ⟨≡ b 0⟩ :then ⟨break⟩⟩
+    ⟨≔ :var sum :val ⟨+ sum b⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  sum
+⦄⟩
+
+⟨test :name t_wasm_magic_hex :body ⦃
+  ⟨let :name hdr :type Bytes :val b"\x00asm\x01\x00\x00\x00"⟩
+  ⟨∧
+    ⟨≡ ⟨bytes_len :buf hdr⟩ 8⟩
+    ⟨≡ ⟨bytes_get :buf hdr :idx 0⟩ 0x00⟩
+    ⟨≡ ⟨bytes_get :buf hdr :idx 1⟩ 'a'⟩
+    ⟨≡ ⟨bytes_get :buf hdr :idx 4⟩ 0x01⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name t_uleb_loop_hex :body ⦃
+  ⟨let :name raw :type Bytes :val b"\xe5\x8e\x26\x80"⟩
+  ⟨∧
+    ⟨≡ ⟨call :fn decode_uleb_loop :args ⟦:buf raw :offset 0⟧⟩ 624_485⟩
+    ⟨≡ ⟨call :fn decode_uleb_loop :args ⟦:buf raw :offset 3⟧⟩ -1⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name t_loop_with_break :body ⦃
+  ⟨call :fn sum_until_zero :args ⟦:buf b"\x0a\x14\x1e\x00\xff"⟧⟩
+⦄ :expect 60⟩

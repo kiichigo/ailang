@@ -1,0 +1,119 @@
+⟨struct :name UlebRes :fields ⟦(ok bool) (val i32) (next i32)⟧⟩
+
+⟨fn :name vec_to_bytes :params ⟦(v ByteVec)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨vec_len :vec v⟩⟩
+  ⟨let :name out :type Bytes :val ⟨bytes_new :len n⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨bytes_set :buf out :idx i :val ⟨vec_get :vec v :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name encode_uleb128 :params ⟦(val i32)⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 5⟩⟩
+  ⟨let :name x :type i32 :val val⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name byte :type i32 :val ⟨& x 0b0111_1111⟩⟩
+    ⟨≔ :var x :val ⟨>>u x 7⟩⟩
+    ⟨if :cond ⟨≠ x 0⟩
+      :then ⟨vec_push :vec out :val ⟨| byte 0b1000_0000⟩⟩
+      :else ⦃
+        ⟨vec_push :vec out :val byte⟩
+        ⟨≔ :var done :val true⟩
+      ⦄⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name decode_uleb128 :params ⟦(buf Bytes) (offset i32)⟧ :ret UlebRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨if :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
+    :then ⟨return :val ⟨new :type UlebRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩
+    :else unit⟩
+  ⟨let :name result :type i32 :val 0⟩
+  ⟨let :name shift :type i32 :val 0⟩
+  ⟨let :name pos :type i32 :val offset⟩
+  ⟨while :cond true :body ⦃
+    ⟨when :cond ⟨≥ pos n⟩
+      :then ⟨return :val ⟨new :type UlebRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf buf :idx pos⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨cond :cases ⟦
+      (⟨> shift 28⟩ ⟨return :val ⟨new :type UlebRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩)
+      (⟨∧ ⟨≡ shift 28⟩ ⟨≠ ⟨& b 0b1111_0000⟩ 0⟩⟩ ⟨return :val ⟨new :type UlebRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩)
+    ⟧ :else unit⟩
+    ⟨≔ :var result :val ⟨| result ⟨<< ⟨& b 0b0111_1111⟩ shift⟩⟩⟩
+    ⟨when :cond ⟨≡ ⟨& b 0b1000_0000⟩ 0⟩
+      :then ⟨return :val ⟨new :type UlebRes :fields ⟦:ok true :val result :next pos⟧⟩⟩⟩
+    ⟨≔ :var shift :val ⟨+ shift 7⟩⟩
+  ⦄⟩
+  ⟨new :type UlebRes :fields ⟦:ok false :val 0 :next offset⟧⟩
+⦄⟩
+
+⟨test :name test_rt_0 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨call :fn encode_uleb128 :args ⟦:val 0⟧⟩⟩
+  ⟨let :name b :type Bytes :val ⟨call :fn vec_to_bytes :args ⟦:v v⟧⟩⟩
+  ⟨let :name r :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf b :offset 0⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨vec_len :vec v⟩ 1⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 0⟩ 0x00⟩
+     ⟨get :val r :field ok⟩
+     ⟨≡ ⟨get :val r :field val⟩ 0⟩
+     ⟨≡ ⟨get :val r :field next⟩ 1⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rt_127 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨call :fn encode_uleb128 :args ⟦:val 127⟧⟩⟩
+  ⟨let :name b :type Bytes :val ⟨call :fn vec_to_bytes :args ⟦:v v⟧⟩⟩
+  ⟨let :name r :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf b :offset 0⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨vec_len :vec v⟩ 1⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 0⟩ 0x7f⟩
+     ⟨get :val r :field ok⟩
+     ⟨≡ ⟨get :val r :field val⟩ 127⟩
+     ⟨≡ ⟨get :val r :field next⟩ 1⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rt_128 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨call :fn encode_uleb128 :args ⟦:val 128⟧⟩⟩
+  ⟨let :name b :type Bytes :val ⟨call :fn vec_to_bytes :args ⟦:v v⟧⟩⟩
+  ⟨let :name r :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf b :offset 0⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨vec_len :vec v⟩ 2⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 0⟩ 0x80⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 1⟩ 0x01⟩
+     ⟨get :val r :field ok⟩
+     ⟨≡ ⟨get :val r :field val⟩ 128⟩
+     ⟨≡ ⟨get :val r :field next⟩ 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rt_624485 :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨call :fn encode_uleb128 :args ⟦:val 624_485⟧⟩⟩
+  ⟨let :name b :type Bytes :val ⟨call :fn vec_to_bytes :args ⟦:v v⟧⟩⟩
+  ⟨let :name r :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf b :offset 0⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨vec_len :vec v⟩ 3⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 0⟩ 0xe5⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 1⟩ 0x8e⟩
+     ⟨≡ ⟨bytes_get :buf b :idx 2⟩ 0x26⟩
+     ⟨get :val r :field ok⟩
+     ⟨≡ ⟨get :val r :field val⟩ 624_485⟩
+     ⟨≡ ⟨get :val r :field next⟩ 3⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_truncated_and_oob :body ⦃
+  ⟨let :name trunc :type Bytes :val ⟨bytes_new :len 2⟩⟩
+  ⟨bytes_set :buf trunc :idx 0 :val 0x80⟩
+  ⟨bytes_set :buf trunc :idx 1 :val 0x80⟩
+  ⟨let :name r1 :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf trunc :offset 0⟧⟩⟩
+  ⟨let :name r2 :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf trunc :offset 2⟧⟩⟩
+  ⟨let :name r3 :type UlebRes :val ⟨call :fn decode_uleb128 :args ⟦:buf trunc :offset -1⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩
+     ⟨≡ ⟨get :val r1 :field val⟩ 0⟩
+     ⟨≡ ⟨get :val r1 :field next⟩ 0⟩
+     ⟨¬ ⟨get :val r2 :field ok⟩⟩
+     ⟨≡ ⟨get :val r2 :field val⟩ 0⟩
+     ⟨≡ ⟨get :val r2 :field next⟩ 2⟩
+     ⟨¬ ⟨get :val r3 :field ok⟩⟩
+     ⟨≡ ⟨get :val r3 :field val⟩ 0⟩
+     ⟨≡ ⟨get :val r3 :field next⟩ -1⟩⟩
+⦄ :expect true⟩
