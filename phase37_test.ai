@@ -1,0 +1,37 @@
+; Phase 37: Built-in runtime contract & boundary tests
+
+⟨fn :name test_bytes_u8_mask :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name b :type Bytes :val ⟨bytes_new :len 4⟩⟩
+  ⟨bytes_set :buf b :idx 0 :val 0x1234⟩
+  ⟨bytes_set :buf b :idx 1 :val -1⟩
+  ⟨+ ⟨* ⟨bytes_get :buf b :idx 0⟩ 1000⟩ ⟨bytes_get :buf b :idx 1⟩⟩
+⦄⟩
+
+⟨fn :name test_vec_u8_mask_and_cap0 :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 0⟩⟩
+  ⟨vec_push :vec v :val 0x1AB⟩
+  ⟨vec_push :vec v :val 0x2CD⟩
+  ⟨+ ⟨* ⟨vec_get :vec v :idx 0⟩ 1000⟩ ⟨vec_get :vec v :idx 1⟩⟩
+⦄⟩
+
+⟨fn :name test_list_cap0_clear_reuse :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name xs :type List<i32> :val ⟨list_new :elem i32 :cap 0⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 20⟩ :body ⦃
+    ⟨list_push :list xs :val i⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name len_before :type i32 :val ⟨list_len :list xs⟩⟩
+  ⟨list_clear :list xs⟩
+  ⟨list_push :list xs :val 99⟩
+  ⟨+ ⟨* len_before 1000⟩ ⟨+ ⟨* ⟨list_len :list xs⟩ 100⟩ ⟨list_pop :list xs⟩⟩⟩
+⦄⟩
+
+⟨fn :name test_rem_signed :params ⟦⟧ :ret i32 :effects pure :body ⦃
+  ⟨+ ⟨* ⟨% -7 3⟩ 100⟩ ⟨% 7 -3⟩⟩
+⦄⟩
+
+⟨test :name p37_bytes_u8_mask :body ⦃ ⟨call :fn test_bytes_u8_mask :args ⟦⟧⟩ ⦄ :expect 52255⟩
+⟨test :name p37_vec_u8_mask_and_cap0 :body ⦃ ⟨call :fn test_vec_u8_mask_and_cap0 :args ⟦⟧⟩ ⦄ :expect 171205⟩
+⟨test :name p37_list_cap0_clear_reuse :body ⦃ ⟨call :fn test_list_cap0_clear_reuse :args ⟦⟧⟩ ⦄ :expect 20199⟩
+⟨test :name p37_rem_signed :body ⦃ ⟨call :fn test_rem_signed :args ⟦⟧⟩ ⦄ :expect -99⟩

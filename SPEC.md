@@ -1,4 +1,4 @@
-# AI-Lang (Phase 36) Specification
+# AI-Lang (Phase 37) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -127,18 +127,42 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`, `⟨vec_to_bytes :vec v⟩` (`alloc`; returns a fresh immutable `Bytes` copy of `v`'s contents without mutating `v`)
 - **`List<T>` (labeled)**: `⟨list_new :elem T :cap n⟩`, `⟨list_len :list l⟩`, `⟨list_get :list l :idx i⟩`, `⟨list_set :list l :idx i :val x⟩`, `⟨list_push :list l :val x⟩`, `⟨list_pop :list l⟩`, `⟨list_clear :list l⟩`
 
+### Built-in Runtime Contracts (Verified Against Compiler)
+| Form / Op | Signature | Effect | Init / Clamping / Bounds / Truncation |
+|---|---|---|---|
+| `⟨% a b⟩` | `(i32, i32) -> i32` | `pure` | Signed WASM `i32.rem_s`; traps on `b ≡ 0` |
+| `⟨/ a b⟩` | `(i32, i32) -> i32` | `pure` | Signed WASM `i32.div_s`; traps on `b ≡ 0` or `INT32_MIN / -1` |
+| `⟨¬ a⟩` | `(bool) -> bool` | `pure` | Logical `bool` NOT (not bitwise invert) |
+| `⟨^ a b⟩` | `(i32, i32) -> i32` | `pure` | Bitwise `i32.xor` |
+| `⟨bytes_new :len n⟩` | `(i32) -> Bytes` | `alloc` | NOT explicitly zeroed (reused `with_arena` space may hold prior bytes); traps if `n < 0` |
+| `⟨bytes_len :buf b⟩` | `(Bytes) -> i32` | `pure` | Reads header length |
+| `⟨bytes_get :buf b :idx i⟩` | `(Bytes, i32) -> i32` | `pure` | Unsigned `i32.ge_u` check vs `len` (traps OOB); returns `0..255` |
+| `⟨bytes_set :buf b :idx i :val x⟩` | `(Bytes, i32, i32) -> Unit` | `mem` | Unsigned check vs `len` (traps OOB); `i32.store8` truncates `x` to `x & 0xFF` |
+| `⟨vec_new :cap n⟩` | `(i32) -> ByteVec` | `alloc` | `len = 0`; clamps `cap < 8` up to `8` |
+| `⟨vec_len :vec v⟩` | `(ByteVec) -> i32` | `pure` | Reads header length |
+| `⟨vec_get :vec v :idx i⟩` | `(ByteVec, i32) -> i32` | `pure` | Unsigned check vs `len` (traps OOB); returns `0..255` |
+| `⟨vec_push :vec v :val x⟩` | `(ByteVec, i32) -> Unit` | `mem` | Auto-expands `cap` (2×); `i32.store8` truncates `x` to `x & 0xFF` |
+| `⟨vec_to_bytes :vec v⟩` | `(ByteVec) -> Bytes` | `alloc` | Fresh immutable `Bytes` copy of `v[0..len)`; does not mutate `v` |
+| `⟨list_new :elem T :cap n⟩` | `(type T, i32) -> List<T>` | `alloc` | `len = 0`; clamps `cap < 8` up to `8` |
+| `⟨list_len :list l⟩` | `(List<T>) -> i32` | `pure` | Reads header length |
+| `⟨list_get :list l :idx i⟩` | `(List<T>, i32) -> T` | `pure` | Unsigned check vs `len` (traps OOB) |
+| `⟨list_set :list l :idx i :val x⟩` | `(List<T>, i32, T) -> Unit` | `mem` | Unsigned check vs `len` (traps OOB) |
+| `⟨list_push :list l :val x⟩` | `(List<T>, T) -> Unit` | `mem` | Auto-expands `cap` (2×) |
+| `⟨list_pop :list l⟩` | `(List<T>) -> T` | `mem` | Removes and returns last element; traps if `len ≡ 0` |
+| `⟨list_clear :list l⟩` | `(List<T>) -> Unit` | `mem` | Sets `len = 0`; preserves `cap` and `data_ptr` |
+
 ## Tooling (`ailang/ai_lsp.py`)
 - `python3 ailang/ai_lsp.py symbols <file.ai>` (resolves imported files with `"from"` tags)
 - `python3 ailang/ai_lsp.py slice <file.ai> <symbol>` (resolves imported callees and structs with `"from"` tags)
 - `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
-- `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (for `import` forms, pass the `:path` string e.g. `std_bytes.ai` as `<symbol>`)
-- `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; updates existing symbols in place and appends new symbols at EOF; commits only after whole-file type-check and tests pass)
-- `python3 ailang/ai_lsp.py patch [--no-test] <file.ai> <ast_path> <snippet.ai|-> <out.wasm>` (pure-AST atomic branch replacement using `ast_path`: mutates the in-memory AST node directly, compiles from AST without text re-parsing, runs tests, rolls back on failure, and writes canonical serialized `.ai` on commit; also includes `compile_ms`/`test_ms`/`elapsed_ms`)
+- `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (matches by `(kind, name)`; emits `compile_ms`/`test_ms`/`elapsed_ms`; for `import` forms, pass `:path` string e.g. `std_bytes.ai`)
+- `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "kind"?, "code"|"file"|"delete": true}`; matches by `(kind, name)` and rejects ambiguous deletes with `E_AMBIGUOUS_SYMBOL`; emits `compile_ms`/`test_ms`/`elapsed_ms`)
+- `python3 ailang/ai_lsp.py patch [--no-test] <file.ai> <ast_path> <snippet.ai|-> <out.wasm>` (pure-AST atomic branch replacement using `ast_path`: mutates the in-memory AST node directly, compiles from AST without text re-parsing, runs tests, rolls back on failure, writes canonical serialized `.ai` on commit, and emits `compile_ms`/`test_ms`/`elapsed_ms`)
 - `python3 ailang/ai_lsp.py serialize <file.ai>` (emits canonical AST-serialized single-line-per-form `.ai` source with `elapsed_ms`)
-- `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
-- `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
+- `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>` (rejects ambiguous same-name symbols with `E_AMBIGUOUS_SYMBOL`; emits `compile_ms`/`test_ms`/`elapsed_ms`)
+- `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; exits `1` when any test fails; reports `actual`/`expected` and delimiter mismatch `expected`/`actual`/`open_line`/`open_col`; missing CLI args return JSON `E_BAD_ARGS` with exit `1`)
 
-## Notes & Idioms (Phase 36)
+## Notes & Idioms (Phase 37)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.

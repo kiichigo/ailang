@@ -313,6 +313,7 @@ def cmd_slice(path: str, sym_name: str):
 
 
 def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_tests: bool = True):
+    t0 = time.perf_counter()
     if os.path.exists(path):
         with open(path, 'r', encoding='utf-8') as f:
             src = f.read()
@@ -349,19 +350,27 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
         action = "inserted"
 
     try:
+        t_c = time.perf_counter()
         wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+        compile_ms = _ms(t_c)
     except comp.CompileError as e:
         e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
     with open(wasm_out, 'wb') as f:
         f.write(wasm)
+    t_t = time.perf_counter()
     test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
         print(json.dumps({
             "ok": False,
             "committed": False,
+            "compile_ms": compile_ms,
+            "test_ms": test_ms,
+            "elapsed_ms": _ms(t0),
             "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"},
             "tests": test_res
         }, ensure_ascii=False))
@@ -377,6 +386,9 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
         "kind": snip_kind,
         "committed": True,
         "wasm_bytes": len(wasm),
+        "compile_ms": compile_ms,
+        "test_ms": test_ms,
+        "elapsed_ms": _ms(t0),
         "tests": test_res,
     }, ensure_ascii=False))
 
@@ -415,40 +427,53 @@ def cmd_test(path: str, wasm_out: str):
     t_t = time.perf_counter()
     test_res = run_wasm_tests(wasm_out, test_names)
     test_ms = _ms(t_t)
-    print(json.dumps({"ok": test_res.get("all_passed", False), "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
+    all_ok = test_res.get("all_passed", False)
+    print(json.dumps({"ok": all_ok, "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
+    if not all_ok:
+        sys.exit(1)
 
 
-def cmd_delete(path: str, sym_name: str, wasm_out: str):
+def cmd_delete(path: str, sym_name: str, wasm_out: str, sym_kind: str = None):
+    t0 = time.perf_counter()
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     items = extract_top_level_spans(src)
-    matches = [it for it in items if it["name"] == sym_name]
+    matches = [it for it in items if it["name"] == sym_name and (sym_kind is None or it["kind"] == sym_kind)]
     if not matches:
-        print(json.dumps({"ok": False, "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}))
+        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}))
+        sys.exit(1)
+    if len(matches) > 1 and sym_kind is None:
+        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {[m['kind'] for m in matches]}; specify kind"}}))
         sys.exit(1)
     it = matches[0]
     new_src = (src[:it["start"]].rstrip() + "\n\n" + src[it["end"]:].lstrip()).strip() + "\n"
     try:
+        t_c = time.perf_counter()
         wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+        compile_ms = _ms(t_c)
     except comp.CompileError as e:
         e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
     with open(wasm_out, 'wb') as f:
         f.write(wasm)
+    t_t = time.perf_counter()
     test_res = run_wasm_tests(wasm_out, test_names)
+    test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
-        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
         sys.exit(1)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(new_src)
-    print(json.dumps({"ok": True, "action": "deleted", "symbol": sym_name, "committed": True, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "action": "deleted", "symbol": sym_name, "kind": it["kind"], "committed": True, "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
 
 
 def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bool = True):
     """Atomically apply multiple symbol upserts/deletes from a JSON manifest.
-    Manifest format: [{"symbol": "name", "code": "..."} | {"symbol": "name", "file": "..."} | {"symbol": "name", "delete": true}, ...]
+    Manifest format: [{"symbol": "name", "kind": "fn"|"struct"|"const"|"test"|"import" (optional), "code": "..."} | {"symbol": "name", "file": "..."} | {"symbol": "name", "delete": true}, ...]
     """
+    t0 = time.perf_counter()
     raw = sys.stdin.read() if manifest_path == '-' else open(manifest_path, 'r', encoding='utf-8').read()
     try:
         ops = json.loads(raw)
@@ -467,15 +492,19 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
             print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
             sys.exit(1)
         sym_name = op["symbol"]
+        op_kind = op.get("kind")
         if op.get("delete"):
             items = extract_top_level_spans(new_src)
-            matches = [it for it in items if it["name"] == sym_name]
+            matches = [it for it in items if it["name"] == sym_name and (op_kind is None or it["kind"] == op_kind)]
             if not matches:
-                print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
+                print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
+                sys.exit(1)
+            if len(matches) > 1 and op_kind is None:
+                print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {[m['kind'] for m in matches]}; specify 'kind'"}}, ensure_ascii=False))
                 sys.exit(1)
             it = matches[0]
             new_src = (new_src[:it["start"]].rstrip() + "\n\n" + new_src[it["end"]:].lstrip()).strip() + "\n"
-            applied.append({"symbol": sym_name, "action": "deleted"})
+            applied.append({"symbol": sym_name, "kind": it["kind"], "action": "deleted"})
             continue
 
         if "code" in op:
@@ -498,34 +527,43 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
             print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
             sys.exit(1)
 
+        snip_kind = snip_items[0]["kind"]
+        if op_kind is not None and op_kind != snip_kind:
+            print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_KIND_MISMATCH", "message": f"Manifest kind '{op_kind}' does not match snippet kind '{snip_kind}'"}}, ensure_ascii=False))
+            sys.exit(1)
         existing = extract_top_level_spans(new_src)
-        matches = [it for it in existing if it["name"] == sym_name]
+        matches = [it for it in existing if it["kind"] == snip_kind and it["name"] == sym_name]
         if matches:
             it = matches[0]
             new_src = new_src[:it["start"]] + snippet + new_src[it["end"]:]
-            applied.append({"symbol": sym_name, "action": "updated"})
+            applied.append({"symbol": sym_name, "kind": snip_kind, "action": "updated"})
         else:
             new_src = new_src.rstrip() + "\n\n" + snippet + "\n"
-            applied.append({"symbol": sym_name, "action": "inserted"})
+            applied.append({"symbol": sym_name, "kind": snip_kind, "action": "inserted"})
 
     try:
+        t_c = time.perf_counter()
         wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+        compile_ms = _ms(t_c)
     except comp.CompileError as e:
         e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
     with open(wasm_out, 'wb') as f:
         f.write(wasm)
+    t_t = time.perf_counter()
     test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
-        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
         sys.exit(1)
 
     with open(path, 'w', encoding='utf-8') as f:
         f.write(new_src)
 
-    print(json.dumps({"ok": True, "committed": True, "applied": applied, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "committed": True, "applied": applied, "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
 
 
 
@@ -777,32 +815,47 @@ def cmd_patch(path: str, ast_path: str, snippet_path: str, wasm_out: str, run_te
         "tests": test_res,
     }, ensure_ascii=False))
 
+def _require_args(args: List[str], count: int, usage: str):
+    if len(args) < count:
+        print(json.dumps({"ok": False, "error": {"code": "E_BAD_ARGS", "message": f"Usage: ai_lsp.py {usage}"}}, ensure_ascii=False))
+        sys.exit(1)
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'symbols':
+        _require_args(sys.argv[2:], 1, 'symbols <file.ai>')
         cmd_symbols(sys.argv[2])
     elif cmd == 'slice':
+        _require_args(sys.argv[2:], 2, 'slice <file.ai> <symbol>')
         cmd_slice(sys.argv[2], sys.argv[3])
     elif cmd == 'upsert':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]
+        _require_args(args, 4, 'upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>')
         cmd_upsert(args[0], args[1], args[2], args[3], run_tests=do_test)
     elif cmd == 'batch-upsert':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]
+        _require_args(args, 3, 'batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>')
         cmd_batch_upsert(args[0], args[1], args[2], run_tests=do_test)
     elif cmd == 'patch':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]
+        _require_args(args, 4, 'patch [--no-test] <file.ai> <ast_path> <snippet.ai|-> <out.wasm>')
         cmd_patch(args[0], args[1], args[2], args[3], run_tests=do_test)
     elif cmd == 'delete':
+        _require_args(sys.argv[2:], 3, 'delete <file.ai> <symbol> <out.wasm>')
         cmd_delete(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == 'check':
+        _require_args(sys.argv[2:], 1, 'check <file.ai>')
         cmd_check(sys.argv[2])
     elif cmd == 'serialize':
+        _require_args(sys.argv[2:], 1, 'serialize <file.ai>')
         cmd_serialize(sys.argv[2])
     elif cmd == 'test':
+        _require_args(sys.argv[2:], 2, 'test <file.ai> <out.wasm>')
         cmd_test(sys.argv[2], sys.argv[3])
     else:
-        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|patch [--no-test]|serialize|delete|test] ...", file=sys.stderr)
+        print(json.dumps({"ok": False, "error": {"code": "E_BAD_ARGS", "message": "Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|patch [--no-test]|serialize|delete|test] ..."}}, ensure_ascii=False))
         sys.exit(1)

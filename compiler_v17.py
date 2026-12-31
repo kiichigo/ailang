@@ -914,7 +914,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 arena_stack.pop()
             if bt not in ('i32', 'bool', 'Unit', '⊥'):
                 raise CompileError(
-                    "E_TYPE_MISMATCH",
+                    "E_ARENA_ESCAPE",
                     f"'with_arena' body cannot return heap reference type '{bt}' (prevents dangling pointers)",
                     args[':body'].line, args[':body'].col,
                     expected='i32|bool|Unit', actual=bt
