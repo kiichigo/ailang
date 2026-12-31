@@ -4,15 +4,6 @@
 
 ⟨struct :name BuildRes :fields ⟦(ok bool) (wasm ByteVec)⟧⟩
 
-⟨fn :name skip_ws :params ⟦(src Bytes) (pos i32)⟧ :ret i32 :effects pure :body ⦃
-  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
-  ⟨let :name i :type i32 :val pos⟩
-  ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
-    ⟨≔ :var i :val ⟨+ i 1⟩⟩
-  ⦄⟩
-  i
-⦄⟩
-
 ⟨fn :name vec_eq :params ⟦(a ByteVec) (b ByteVec)⟧ :ret bool :effects pure :body ⦃
   ⟨let :name n :type i32 :val ⟨vec_len :vec a⟩⟩
   ⟨when :cond ⟨≠ n ⟨vec_len :vec b⟩⟩ :then ⟨return :val false⟩⟩
@@ -27,18 +18,18 @@
 ⟨fn :name compile_bin_expr :params ⟦(src Bytes)⟧ :ret BuildRes :effects mem :body ⦃
   ⟨let :name empty_wasm :type ByteVec :val ⟨vec_new :cap 0⟩⟩
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
-  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos 0⟧⟩⟩
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset 0⟧⟩⟩
   ⟨let :name lhs_res :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset p⟧⟩⟩
   ⟨when :cond ⟨¬ ⟨get :val lhs_res :field ok⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
   ⟨let :name lhs :type i32 :val ⟨get :val lhs_res :field val⟩⟩
-  ⟨let :name p2 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨get :val lhs_res :field next⟩⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val lhs_res :field next⟩⟧⟩⟩
   ⟨when :cond ⟨≥ p2 n⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
   ⟨let :name op :type i32 :val ⟨bytes_get :buf src :idx p2⟩⟩
-  ⟨let :name p3 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨+ p2 1⟩⟧⟩⟩
+  ⟨let :name p3 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ p2 1⟩⟧⟩⟩
   ⟨let :name rhs_res :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset p3⟧⟩⟩
   ⟨when :cond ⟨¬ ⟨get :val rhs_res :field ok⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
   ⟨let :name rhs :type i32 :val ⟨get :val rhs_res :field val⟩⟩
-  ⟨let :name p4 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :pos ⟨get :val rhs_res :field next⟩⟧⟩⟩
+  ⟨let :name p4 :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val rhs_res :field next⟩⟧⟩⟩
   ⟨when :cond ⟨≠ p4 n⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
   ⟨when :cond ⟨∧ ⟨≡ op '/'⟩ ⟨≡ rhs 0⟩⟩ :then ⟨return :val ⟨new :type BuildRes :fields ⟦:ok false :wasm empty_wasm⟧⟩⟩⟩
   ⟨let :name valid_op :type bool :val ⟨match :val op :cases ⟦('+' true) ('-' true) ('*' true) ('/' true)⟧ :else false⟩⟩

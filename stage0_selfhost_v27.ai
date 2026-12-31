@@ -1,0 +1,81 @@
+⟨import :path b"stage0_ailang_v26.ai"⟩
+
+; Phase 27: Stage-0 Self-Hosting Application
+; Uses compile_ailang imported from stage0_ailang_v26.ai to compile 3 non-trivial AI-Lang programs.
+
+; ============================================================================
+; Program A: Recursive AST Expression Evaluator
+; Evaluates ((0x10 + 0b101) * 3) - (17 % 5) = 61
+; ============================================================================
+
+⟨fn :name compile_prog_a_ast_eval :params ⟦⟧ :ret CompileResult :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val b"⟨struct :name Expr :fields ⟦(op i32) (val i32) (left Expr) (right Expr)⟧⟩\n⟨fn :name lit :params ⟦(v i32)⟧ :ret Expr :effects mem :body ⦃\n  ⟨new :type Expr :fields ⟦:op 0 :val v :left 0 :right 0⟧⟩\n⦄⟩\n⟨fn :name bin :params ⟦(op i32) (l Expr) (r Expr)⟧ :ret Expr :effects mem :body ⦃\n  ⟨new :type Expr :fields ⟦:op op :val 0 :left l :right r⟧⟩\n⦄⟩\n⟨fn :name div_i32 :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃\n  ⟨let :name neg :type bool :val ⟨≠ ⟨< a 0⟩ ⟨< b 0⟩⟩⟩\n  ⟨let :name ua :type i32 :val ⟨if :cond ⟨< a 0⟩ :then ⟨- 0 a⟩ :else a⟩⟩\n  ⟨let :name ub :type i32 :val ⟨if :cond ⟨< b 0⟩ :then ⟨- 0 b⟩ :else b⟩⟩\n  ⟨let :name q :type i32 :val 0⟩\n  ⟨while :cond ⟨≥ ua ub⟩ :body ⦃\n    ⟨≔ :var ua :val ⟨- ua ub⟩⟩\n    ⟨≔ :var q :val ⟨+ q 1⟩⟩\n  ⦄⟩\n  ⟨if :cond neg :then ⟨- 0 q⟩ :else q⟩\n⦄⟩\n⟨fn :name eval :params ⟦(e Expr)⟧ :ret i32 :effects pure :body ⦃\n  ⟨let :name op :type i32 :val ⟨get :val e :field op⟩⟩\n  ⟨if :cond ⟨≡ op 0⟩\n      :then ⟨get :val e :field val⟩\n      :else ⦃\n        ⟨let :name l :type i32 :val ⟨call :fn eval :args ⟦:e ⟨get :val e :field left⟩⟧⟩⟩\n        ⟨let :name r :type i32 :val ⟨call :fn eval :args ⟦:e ⟨get :val e :field right⟩⟧⟩⟩\n        ⟨match :val op :cases ⟦\n          ('+' ⟨+ l r⟩)\n          ('-' ⟨- l r⟩)\n          ('*' ⟨* l r⟩)\n          ('/' ⟨call :fn div_i32 :args ⟦:a l :b r⟧⟩)\n          ('%' ⟨% l r⟩)\n          ('&' ⟨& l r⟩)\n          ('|' ⟨| l r⟩)\n        ⟧ :else 0⟩\n      ⦄⟩\n⦄⟩\n⟨fn :name main :params ⟦⟧ :ret i32 :effects mem :body ⦃\n  ⟨let :name n1 :type Expr :val ⟨call :fn lit :args ⟦:v 0x10⟧⟩⟩\n  ⟨let :name n2 :type Expr :val ⟨call :fn lit :args ⟦:v 0b101⟧⟩⟩\n  ⟨let :name s1 :type Expr :val ⟨call :fn bin :args ⟦:op '+' :l n1 :r n2⟧⟩⟩\n  ⟨let :name n3 :type Expr :val ⟨call :fn lit :args ⟦:v 3⟧⟩⟩\n  ⟨let :name p1 :type Expr :val ⟨call :fn bin :args ⟦:op '*' :l s1 :r n3⟧⟩⟩\n  ⟨let :name n4 :type Expr :val ⟨call :fn lit :args ⟦:v 17⟧⟩⟩\n  ⟨let :name n5 :type Expr :val ⟨call :fn lit :args ⟦:v 5⟧⟩⟩\n  ⟨let :name m1 :type Expr :val ⟨call :fn bin :args ⟦:op '%' :l n4 :r n5⟧⟩⟩\n  ⟨let :name root :type Expr :val ⟨call :fn bin :args ⟦:op '-' :l p1 :r m1⟧⟩⟩\n  ⟨call :fn eval :args ⟦:e root⟧⟩\n⦄⟩"⟩
+  ⟨call :fn compile_ailang :args ⟦:src src⟧⟩
+⦄⟩
+
+⟨fn :name prog_a_wasm :params ⟦⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨get :val ⟨call :fn compile_prog_a_ast_eval :args ⟦⟧⟩ :field wasm⟩
+⦄⟩
+
+; ============================================================================
+; Program B: Mini RPN Stack Calculator
+; Evaluates b"10 0x0f + 3 * 5 -" = 70
+; ============================================================================
+
+⟨fn :name compile_prog_b_rpn_calc :params ⟦⟧ :ret CompileResult :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val b"⟨fn :name is_ws_r :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃\n  ⟨∨ ⟨≡ ch ' '⟩ ⟨≡ ch '\\t'⟩ ⟨≡ ch '\\n'⟩ ⟨≡ ch '\\r'⟩⟩\n⦄⟩\n⟨fn :name hex_d :params ⟦(ch i32)⟧ :ret i32 :effects pure :body ⦃\n  ⟨cond :cases ⟦\n    (⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ ⟨- ch '0'⟩)\n    (⟨∧ ⟨≥ ch 'a'⟩ ⟨≤ ch 'f'⟩⟩ ⟨+ ⟨- ch 'a'⟩ 10⟩)\n    (⟨∧ ⟨≥ ch 'A'⟩ ⟨≤ ch 'F'⟩⟩ ⟨+ ⟨- ch 'A'⟩ 10⟩)\n  ⟧ :else -1⟩\n⦄⟩\n⟨fn :name div_i32 :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃\n  ⟨let :name neg :type bool :val ⟨≠ ⟨< a 0⟩ ⟨< b 0⟩⟩⟩\n  ⟨let :name ua :type i32 :val ⟨if :cond ⟨< a 0⟩ :then ⟨- 0 a⟩ :else a⟩⟩\n  ⟨let :name ub :type i32 :val ⟨if :cond ⟨< b 0⟩ :then ⟨- 0 b⟩ :else b⟩⟩\n  ⟨let :name q :type i32 :val 0⟩\n  ⟨while :cond ⟨≥ ua ub⟩ :body ⦃\n    ⟨≔ :var ua :val ⟨- ua ub⟩⟩\n    ⟨≔ :var q :val ⟨+ q 1⟩⟩\n  ⦄⟩\n  ⟨if :cond neg :then ⟨- 0 q⟩ :else q⟩\n⦄⟩\n⟨fn :name eval_rpn :params ⟦(s Bytes)⟧ :ret i32 :effects mem :body ⦃\n  ⟨let :name n :type i32 :val ⟨bytes_len :buf s⟩⟩\n  ⟨let :name stk :type List<i32> :val ⟨list_new :elem i32 :cap 8⟩⟩\n  ⟨let :name i :type i32 :val 0⟩\n  ⟨while :cond ⟨< i n⟩ :body ⦃\n    ⟨let :name ch :type i32 :val ⟨bytes_get :buf s :idx i⟩⟩\n    ⟨when :cond ⟨call :fn is_ws_r :args ⟦:ch ch⟧⟩ :then ⦃\n      ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨when :cond ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ :then ⦃\n      ⟨let :name base :type i32 :val 10⟩\n      ⟨when :cond ⟨∧ ⟨≡ ch '0'⟩ ⟨< ⟨+ i 1⟩ n⟩⟩ :then ⦃\n        ⟨let :name pfx :type i32 :val ⟨bytes_get :buf s :idx ⟨+ i 1⟩⟩⟩\n        ⟨when :cond ⟨∨ ⟨≡ pfx 'x'⟩ ⟨≡ pfx 'X'⟩⟩ :then ⦃\n          ⟨≔ :var base :val 16⟩\n          ⟨≔ :var i :val ⟨+ i 2⟩⟩\n        ⦄⟩\n        ⟨when :cond ⟨∨ ⟨≡ pfx 'b'⟩ ⟨≡ pfx 'B'⟩⟩ :then ⦃\n          ⟨≔ :var base :val 2⟩\n          ⟨≔ :var i :val ⟨+ i 2⟩⟩\n        ⦄⟩\n      ⦄⟩\n      ⟨let :name acc :type i32 :val 0⟩\n      ⟨while :cond ⟨< i n⟩ :body ⦃\n        ⟨let :name d :type i32 :val ⟨call :fn hex_d :args ⟦:ch ⟨bytes_get :buf s :idx i⟩⟧⟩⟩\n        ⟨when :cond ⟨∨ ⟨< d 0⟩ ⟨≥ d base⟩⟩ :then ⟨break⟩⟩\n        ⟨≔ :var acc :val ⟨+ ⟨* acc base⟩ d⟩⟩\n        ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⦄⟩\n      ⟨list_push :list stk :val acc⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨let :name b :type i32 :val ⟨list_pop :list stk⟩⟩\n    ⟨let :name a :type i32 :val ⟨list_pop :list stk⟩⟩\n    ⟨let :name res :type i32 :val ⟨cond :cases ⟦\n      (⟨≡ ch '+'⟩ ⟨+ a b⟩)\n      (⟨≡ ch '-'⟩ ⟨- a b⟩)\n      (⟨≡ ch '*'⟩ ⟨* a b⟩)\n      (⟨≡ ch '/'⟩ ⟨call :fn div_i32 :args ⟦:a a :b b⟧⟩)\n      (⟨≡ ch '%'⟩ ⟨% a b⟩)\n    ⟧ :else 0⟩⟩\n    ⟨list_push :list stk :val res⟩\n    ⟨≔ :var i :val ⟨+ i 1⟩⟩\n  ⦄⟩\n  ⟨list_pop :list stk⟩\n⦄⟩\n⟨fn :name main :params ⟦⟧ :ret i32 :effects mem :body ⦃\n  ⟨call :fn eval_rpn :args ⟦:s b\"10 0x0f + 3 * 5 -\"⟧⟩\n⦄⟩"⟩
+  ⟨call :fn compile_ailang :args ⟦:src src⟧⟩
+⦄⟩
+
+⟨fn :name prog_b_wasm :params ⟦⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨get :val ⟨call :fn compile_prog_b_rpn_calc :args ⟦⟧⟩ :field wasm⟩
+⦄⟩
+
+; ============================================================================
+; Program C: Multi-Pass Constant Counter / Symbol Scanner
+; Scans b"; comment\n⟨fn '\'' '\\' 0x10 0b101⟩" into List<Token>,
+; then counts token kinds in a second pass using match + list_get.
+; Packed count: n_angle*1000 + n_num*100 + n_char*10 + n_ident = 2221
+; ============================================================================
+
+⟨fn :name compile_prog_c_scanner :params ⟦⟧ :ret CompileResult :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val b"⟨const :name TOK_LANGLE :type i32 :val 1⟩\n⟨const :name TOK_RANGLE :type i32 :val 2⟩\n⟨const :name TOK_NUM :type i32 :val 3⟩\n⟨const :name TOK_CHAR :type i32 :val 4⟩\n⟨const :name TOK_IDENT :type i32 :val 5⟩\n⟨struct :name Token :fields ⟦(kind i32) (val i32)⟧⟩\n⟨fn :name is_ws_s :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃\n  ⟨∨ ⟨≡ ch ' '⟩ ⟨≡ ch '\\t'⟩ ⟨≡ ch '\\n'⟩ ⟨≡ ch '\\r'⟩⟩\n⦄⟩\n⟨fn :name hex_s :params ⟦(ch i32)⟧ :ret i32 :effects pure :body ⦃\n  ⟨cond :cases ⟦\n    (⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ ⟨- ch '0'⟩)\n    (⟨∧ ⟨≥ ch 'a'⟩ ⟨≤ ch 'f'⟩⟩ ⟨+ ⟨- ch 'a'⟩ 10⟩)\n    (⟨∧ ⟨≥ ch 'A'⟩ ⟨≤ ch 'F'⟩⟩ ⟨+ ⟨- ch 'A'⟩ 10⟩)\n  ⟧ :else -1⟩\n⦄⟩\n⟨fn :name is_id_start_s :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃\n  ⟨∨ ⟨∧ ⟨≥ ch 'a'⟩ ⟨≤ ch 'z'⟩⟩ ⟨∧ ⟨≥ ch 'A'⟩ ⟨≤ ch 'Z'⟩⟩ ⟨≡ ch '_'⟩⟩\n⦄⟩\n⟨fn :name is_id_cont_s :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃\n  ⟨∨ ⟨call :fn is_id_start_s :args ⟦:ch ch⟧⟩ ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩⟩\n⦄⟩\n⟨fn :name scan :params ⟦(src Bytes)⟧ :ret List<Token> :effects mem :body ⦃\n  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩\n  ⟨let :name toks :type List<Token> :val ⟨list_new :elem Token :cap 4⟩⟩\n  ⟨let :name i :type i32 :val 0⟩\n  ⟨while :cond ⟨< i n⟩ :body ⦃\n    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩\n    ⟨when :cond ⟨call :fn is_ws_s :args ⟦:ch ch⟧⟩ :then ⦃\n      ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨when :cond ⟨≡ ch ';'⟩ :then ⦃\n      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ '\\n'⟩⟩ :body ⦃\n        ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⦄⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨when :cond ⟨∧ ⟨≡ ch 226⟩ ⟨< ⟨+ i 2⟩ n⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩ 159⟩⟩ :then ⦃\n      ⟨let :name b2 :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 2⟩⟩⟩\n      ⟨when :cond ⟨≡ b2 168⟩ :then ⦃\n        ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_LANGLE :val 0⟧⟩⟩\n        ⟨≔ :var i :val ⟨+ i 3⟩⟩\n        ⟨continue⟩\n      ⦄⟩\n      ⟨when :cond ⟨≡ b2 169⟩ :then ⦃\n        ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_RANGLE :val 0⟧⟩⟩\n        ⟨≔ :var i :val ⟨+ i 3⟩⟩\n        ⟨continue⟩\n      ⦄⟩\n    ⦄⟩\n    ⟨when :cond ⟨≡ ch '\\''⟩ :then ⦃\n      ⟨let :name c1 :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩⟩\n      ⟨when :cond ⟨≡ c1 '\\\\'⟩ :then ⦃\n        ⟨let :name ec :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 2⟩⟩⟩\n        ⟨let :name cv :type i32 :val ⟨match :val ec :cases ⟦\n          ('n' 10)\n          ('t' 9)\n          ('r' 13)\n          ('\\\\' 92)\n          ('\\'' 39)\n          ('\"' 34)\n          ('0' 0)\n        ⟧ :else ec⟩⟩\n        ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_CHAR :val cv⟧⟩⟩\n        ⟨≔ :var i :val ⟨+ i 4⟩⟩\n      ⦄⟩\n      ⟨when :cond ⟨≠ c1 '\\\\'⟩ :then ⦃\n        ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_CHAR :val c1⟧⟩⟩\n        ⟨≔ :var i :val ⟨+ i 3⟩⟩\n      ⦄⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨when :cond ⟨∧ ⟨≥ ch '0'⟩ ⟨≤ ch '9'⟩⟩ :then ⦃\n      ⟨let :name base :type i32 :val 10⟩\n      ⟨when :cond ⟨∧ ⟨≡ ch '0'⟩ ⟨< ⟨+ i 1⟩ n⟩⟩ :then ⦃\n        ⟨let :name pfx :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩⟩\n        ⟨when :cond ⟨∨ ⟨≡ pfx 'x'⟩ ⟨≡ pfx 'X'⟩⟩ :then ⦃\n          ⟨≔ :var base :val 16⟩\n          ⟨≔ :var i :val ⟨+ i 2⟩⟩\n        ⦄⟩\n        ⟨when :cond ⟨∨ ⟨≡ pfx 'b'⟩ ⟨≡ pfx 'B'⟩⟩ :then ⦃\n          ⟨≔ :var base :val 2⟩\n          ⟨≔ :var i :val ⟨+ i 2⟩⟩\n        ⦄⟩\n      ⦄⟩\n      ⟨let :name acc :type i32 :val 0⟩\n      ⟨while :cond ⟨< i n⟩ :body ⦃\n        ⟨let :name d :type i32 :val ⟨call :fn hex_s :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩\n        ⟨when :cond ⟨∨ ⟨< d 0⟩ ⟨≥ d base⟩⟩ :then ⟨break⟩⟩\n        ⟨≔ :var acc :val ⟨+ ⟨* acc base⟩ d⟩⟩\n        ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⦄⟩\n      ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_NUM :val acc⟧⟩⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨when :cond ⟨call :fn is_id_start_s :args ⟦:ch ch⟧⟩ :then ⦃\n      ⟨let :name start :type i32 :val i⟩\n      ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_id_cont_s :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃\n        ⟨≔ :var i :val ⟨+ i 1⟩⟩\n      ⦄⟩\n      ⟨list_push :list toks :val ⟨new :type Token :fields ⟦:kind TOK_IDENT :val ⟨- i start⟩⟧⟩⟩\n      ⟨continue⟩\n    ⦄⟩\n    ⟨≔ :var i :val ⟨+ i 1⟩⟩\n  ⦄⟩\n  toks\n⦄⟩\n⟨fn :name main :params ⟦⟧ :ret i32 :effects mem :body ⦃\n  ⟨let :name input :type Bytes :val b\"; comment\\n⟨fn '\\'' '\\\\' 0x10 0b101⟩\"⟩\n  ⟨let :name toks :type List<Token> :val ⟨call :fn scan :args ⟦:src input⟧⟩⟩\n  ⟨let :name nt :type i32 :val ⟨list_len :list toks⟩⟩\n  ⟨let :name n_angle :type i32 :val 0⟩\n  ⟨let :name n_num :type i32 :val 0⟩\n  ⟨let :name n_char :type i32 :val 0⟩\n  ⟨let :name n_ident :type i32 :val 0⟩\n  ⟨let :name i :type i32 :val 0⟩\n  ⟨while :cond ⟨< i nt⟩ :body ⦃\n    ⟨let :name t :type Token :val ⟨list_get :list toks :idx i⟩⟩\n    ⟨let :name k :type i32 :val ⟨get :val t :field kind⟩⟩\n    ⟨let :name inc :type i32 :val ⟨match :val k :cases ⟦\n      (TOK_LANGLE 1000)\n      (TOK_RANGLE 1000)\n      (TOK_NUM 100)\n      (TOK_CHAR 10)\n      (TOK_IDENT 1)\n    ⟧ :else 0⟩⟩\n    ⟨when :cond ⟨≡ inc 1000⟩ :then ⟨≔ :var n_angle :val ⟨+ n_angle 1⟩⟩⟩\n    ⟨when :cond ⟨≡ inc 100⟩ :then ⟨≔ :var n_num :val ⟨+ n_num 1⟩⟩⟩\n    ⟨when :cond ⟨≡ inc 10⟩ :then ⟨≔ :var n_char :val ⟨+ n_char 1⟩⟩⟩\n    ⟨when :cond ⟨≡ inc 1⟩ :then ⟨≔ :var n_ident :val ⟨+ n_ident 1⟩⟩⟩\n    ⟨≔ :var i :val ⟨+ i 1⟩⟩\n  ⦄⟩\n  ⟨+ ⟨* n_angle 1000⟩ ⟨+ ⟨* n_num 100⟩ ⟨+ ⟨* n_char 10⟩ n_ident⟩⟩⟩\n⦄⟩"⟩
+  ⟨call :fn compile_ailang :args ⟦:src src⟧⟩
+⦄⟩
+
+⟨fn :name prog_c_wasm :params ⟦⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨get :val ⟨call :fn compile_prog_c_scanner :args ⟦⟧⟩ :field wasm⟩
+⦄⟩
+
+; ============================================================================
+; Tests
+; ============================================================================
+
+⟨test :name test_prog_a_compiles :body ⦃
+  ⟨let :name r :type CompileResult :val ⟨call :fn compile_prog_a_ast_eval :args ⟦⟧⟩⟩
+  ⟨if :cond ⟨∧ ⟨get :val r :field ok⟩ ⟨call :fn vec_starts_with_at :args ⟦:v ⟨get :val r :field wasm⟩ :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
+      :then 1
+      :else ⟨- 0 ⟨get :val r :field err_code⟩⟩⟩
+⦄ :expect 1⟩
+
+⟨test :name test_prog_b_compiles :body ⦃
+  ⟨let :name r :type CompileResult :val ⟨call :fn compile_prog_b_rpn_calc :args ⟦⟧⟩⟩
+  ⟨if :cond ⟨∧ ⟨get :val r :field ok⟩ ⟨call :fn vec_starts_with_at :args ⟦:v ⟨get :val r :field wasm⟩ :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
+      :then 1
+      :else ⟨- 0 ⟨get :val r :field err_code⟩⟩⟩
+⦄ :expect 1⟩
+
+⟨test :name test_prog_c_compiles :body ⦃
+  ⟨let :name r :type CompileResult :val ⟨call :fn compile_prog_c_scanner :args ⟦⟧⟩⟩
+  ⟨if :cond ⟨∧ ⟨get :val r :field ok⟩ ⟨call :fn vec_starts_with_at :args ⟦:v ⟨get :val r :field wasm⟩ :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
+      :then 1
+      :else ⟨- 0 ⟨get :val r :field err_code⟩⟩⟩
+⦄ :expect 1⟩
+
+⟨fn :name char_esc_pair_sum :params ⟦⟧ :ret i32 :effects pure :body ⦃
+  ⟨+ '\'' '\\'⟩
+⦄⟩
+
+⟨test :name test_char_esc_pair_sum :body ⦃
+  ⟨call :fn char_esc_pair_sum :args ⟦⟧⟩
+⦄ :expect 131⟩

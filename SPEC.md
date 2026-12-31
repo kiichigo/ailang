@@ -1,4 +1,4 @@
-# AI-Lang (Phase 20) Specification
+# AI-Lang (Phase 28) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -11,7 +11,7 @@ A safe, zero-ambiguity programming language designed for AI generation, compilin
 - Comments: `;` to end of line
 - Literals:
   - `i32`: decimal (`42`, `-1`, `1_000_000`), 32-bit hex (`0x00000000`–`0xffffffff`, `0x12_ab`), 32-bit binary (`0b0010_1010`, `0B1111_0000`); malformed digit separators (`1__0`, `10_`, `-1__0`, `0b_1`) fail with `E_SYNTAX`. Arithmetic (`+`, `-`, `*`) uses two's-complement 32-bit wraparound (matching WebAssembly `i32`).
-  - `char` (`i32`): ASCII char (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\\'`, `'\''`, `'\"'`, `'0'`)
+  - `char` (`i32`): ASCII char (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\\'`, `'\''`, `'\"'`, `'\0'`)
   - `bool`: `true`, `false`
   - `Bytes`: UTF-8 byte-string literal `b"..."` (supports UTF-8 chars like `b"⟨a⟩"`, `\xNN` hex escapes like `b"\x00asm\x01"`, and `\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\0`)
   - `Unit`: `unit`
@@ -31,7 +31,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `ByteVec` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`u8 data[len]` at `data_ptr`)
 - `List<T>` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`i32` slots/refs at `data_ptr + idx*4`)
 - `struct` (`ptr`): fields packed in declaration order as 4-byte `i32` slots (`ptr + field_idx*4`)
-- Global `0` is the bump allocator heap pointer (internal).
+- Global `0` is the bump allocator heap pointer (internal). `bytes_new` and other allocators are compiler built-ins (not exported WASM functions); when calling exported functions from JS with `Bytes` arguments, write input structs near the end of linear memory (or grow memory) so they do not collide with the heap starting near offset `0`.
 
 ## Top-Level Forms, Modules & Standard Library
 ```text
@@ -43,6 +43,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 ```
 - `import`: resolves `:path` relative to the importing file; duplicate/diamond imports are deduplicated, cycles fail with `E_IMPORT_CYCLE`. Imported files contribute `const`, `struct`, and `fn` definitions only.
 - `const`: named `i32` or `bool` constant usable in expressions AND as `match` case patterns.
+- `fn`: top-level functions support recursion, mutual recursion, and forward references regardless of declaration order.
 
 ### Standard Library Signatures
 `std_bytes.ai`:
@@ -54,6 +55,15 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `skip_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_alnum`, else `-1`)
 - `skip_ident_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_ident_cont`, else `-1`)
 - `find_byte`: `⟦(src Bytes) (offset i32) (target i32)⟧ -> i32` (`pure`; returns index of first matching byte or `-1`)
+- `bytes_slice_copy`: `⟦(src Bytes) (start i32) (end i32)⟧ -> Bytes` (`mem`; allocates a copy of `[start, end)`, clamped to bounds; empty if `start >= end`)
+- `bytes_eq_range`: `⟦(src Bytes) (start i32) (end i32) (target Bytes)⟧ -> bool` (`pure`; zero-alloc comparison of `src[start..end]` against `target`)
+- `scan_ident_end`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; scans `[A-Za-z_][A-Za-z0-9_]*` starting at `offset`, returning end index or `offset` if not an identifier start)
+- `skip_ws_prefix`: `⟦(src Bytes) (offset i32) (prefix Bytes)⟧ -> i32` (`pure`; skips ASCII whitespace then matches `prefix`, returning index after `prefix` or `-1`)
+- `skip_ws_and_comments`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; skips ASCII whitespace and `;` line comments to end-of-line/EOF)
+- `bytes_concat`: `⟦(a Bytes) (b Bytes)⟧ -> Bytes` (`mem`; allocates and returns concatenation `a + b`)
+- `bytes_cmp`: `⟦(a Bytes) (b Bytes)⟧ -> i32` (`pure`; unsigned lexicographical comparison returning `-1`, `0`, or `1`)
+- `bytes_find_sub`: `⟦(src Bytes) (offset i32) (needle Bytes)⟧ -> i32` (`pure`; returns first index of `needle` at or after `offset`, or `-1`; empty needle returns clamped `offset` if `<= len(src)`)
+- `bytes_trim`: `⟦(src Bytes)⟧ -> Bytes` (`mem`; allocates a copy with leading and trailing ASCII whitespace removed)
 
 `std_num.ai` (imports `std_bytes.ai`):
 - `struct ParseRes`: `⟦(ok bool) (val i32) (next i32)⟧`
@@ -63,10 +73,12 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `parse_u32_at`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; returns `-1` on failure)
 - `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; returns `{ok, val, next}`)
 - `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; supports optional leading `-`)
+- `hex_val`: `⟦(ch i32)⟧ -> i32` (`pure`; returns `0..15` for ASCII hex digit or `-1`)
+- `parse_int_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; decimal/`0x`/`0b`, optional `-`, `_` separators; rejects malformed `1__0`, `10_`, `0x_1`)
 
 `std_wasm.ai` (Stage 0 WASM binary emitter):
-- Section/type constants: `WASM_VAL_I32` (`0x7f`), `WASM_TYPE_VOID` (`0x40`), `WASM_SEC_TYPE` (`1`), `WASM_SEC_FUNC` (`3`), `WASM_SEC_EXPORT` (`7`), `WASM_SEC_CODE` (`10`), `WASM_EXPORT_FUNC` (`0x00`)
-- Opcode constants: `WASM_OP_BLOCK` (`0x02`), `WASM_OP_LOOP` (`0x03`), `WASM_OP_IF` (`0x04`), `WASM_OP_ELSE` (`0x05`), `WASM_OP_END` (`0x0b`), `WASM_OP_BR` (`0x0c`), `WASM_OP_BR_IF` (`0x0d`), `WASM_OP_CALL` (`0x10`), `WASM_OP_DROP` (`0x1a`), `WASM_OP_LOCAL_GET` (`0x20`), `WASM_OP_LOCAL_SET` (`0x21`), `WASM_OP_LOCAL_TEE` (`0x22`), `WASM_OP_I32_CONST` (`0x41`), `WASM_OP_I32_EQZ` (`0x45`), `WASM_OP_I32_EQ` (`0x46`), `WASM_OP_I32_NE` (`0x47`), `WASM_OP_I32_LT_S` (`0x48`), `WASM_OP_I32_GT_S` (`0x4a`), `WASM_OP_I32_LE_S` (`0x4c`), `WASM_OP_I32_GE_S` (`0x4e`), `WASM_OP_I32_ADD` (`0x6a`), `WASM_OP_I32_SUB` (`0x6b`), `WASM_OP_I32_MUL` (`0x6c`), `WASM_OP_I32_DIV_S` (`0x6d`)
+- Section/type constants: `WASM_VAL_I32` (`0x7f`), `WASM_TYPE_VOID` (`0x40`), `WASM_SEC_TYPE` (`1`), `WASM_SEC_FUNC` (`3`), `WASM_SEC_MEM` (`5`), `WASM_SEC_GLOBAL` (`6`), `WASM_SEC_EXPORT` (`7`), `WASM_SEC_CODE` (`10`), `WASM_SEC_DATA` (`11`), `WASM_EXPORT_FUNC` (`0x00`), `WASM_EXPORT_MEM` (`2`)
+- Opcode constants: `WASM_OP_BLOCK` (`0x02`), `WASM_OP_LOOP` (`0x03`), `WASM_OP_IF` (`0x04`), `WASM_OP_ELSE` (`0x05`), `WASM_OP_END` (`0x0b`), `WASM_OP_BR` (`0x0c`), `WASM_OP_BR_IF` (`0x0d`), `WASM_OP_CALL` (`0x10`), `WASM_OP_DROP` (`0x1a`), `WASM_OP_LOCAL_GET` (`0x20`), `WASM_OP_LOCAL_SET` (`0x21`), `WASM_OP_LOCAL_TEE` (`0x22`), `WASM_OP_GLOBAL_GET` (`0x23`), `WASM_OP_GLOBAL_SET` (`0x24`), `WASM_OP_I32_CONST` (`0x41`), `WASM_OP_I32_EQZ` (`0x45`), `WASM_OP_I32_EQ` (`0x46`), `WASM_OP_I32_NE` (`0x47`), `WASM_OP_I32_LT_S` (`0x48`), `WASM_OP_I32_GT_S` (`0x4a`), `WASM_OP_I32_LE_S` (`0x4c`), `WASM_OP_I32_GE_S` (`0x4e`), `WASM_OP_I32_ADD` (`0x6a`), `WASM_OP_I32_SUB` (`0x6b`), `WASM_OP_I32_MUL` (`0x6c`), `WASM_OP_I32_DIV_S` (`0x6d`), `WASM_OP_RETURN` (`0x0f`), `WASM_OP_I32_REM_S` (`0x6f`), `WASM_OP_I32_AND` (`0x71`), `WASM_OP_I32_OR` (`0x72`), `WASM_OP_I32_SHL` (`0x74`), `WASM_OP_I32_SHR_S` (`0x75`), `WASM_OP_I32_SHR_U` (`0x76`), `WASM_OP_I32_LOAD` (`0x28`), `WASM_OP_I32_LOAD8_U` (`0x2d`), `WASM_OP_I32_STORE` (`0x36`), `WASM_OP_I32_STORE8` (`0x3a`)
 - `vec_append_bytes`: `⟦(out ByteVec) (src Bytes)⟧ -> Unit` (`mem`)
 - `vec_append_vec`: `⟦(out ByteVec) (src ByteVec)⟧ -> Unit` (`mem`)
 - `vec_eq_bytes`: `⟦(v ByteVec) (expected Bytes)⟧ -> bool` (`pure`)
@@ -115,5 +127,6 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py slice <file.ai> <symbol>` (resolves imported callees and structs with `"from"` tags)
 - `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
 - `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (for `import` forms, pass the `:path` string e.g. `std_bytes.ai` as `<symbol>`)
+- `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; commits only after whole-file type-check and tests pass)
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)

@@ -1,4 +1,4 @@
-; AI-Lang Standard Library: std_bytes.ai
+; AI-Lang Standard Library: std_bytes.ai (spec: Phase 28)
 ; Reusable pure byte/character predicates and slice comparisons.
 
 ⟨fn :name is_ws :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
@@ -158,5 +158,183 @@
     ⟨≡ ⟨call :fn skip_ident_keyword :args ⟦:src b"if_x" :offset 0 :kw b"if"⟧⟩ -1⟩
     ⟨≡ ⟨call :fn skip_ident_keyword :args ⟦:src b"if2" :offset 0 :kw b"if"⟧⟩ -1⟩
     ⟨≡ ⟨call :fn skip_ident_keyword :args ⟦:src b"if" :offset 0 :kw b"if"⟧⟩ 2⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name bytes_slice_copy :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name s :type i32 :val ⟨if :cond ⟨< start 0⟩ :then 0 :else start⟩⟩
+  ⟨let :name e :type i32 :val ⟨if :cond ⟨> end n⟩ :then n :else end⟩⟩
+  ⟨when :cond ⟨≥ s e⟩ :then ⟨return :val ⟨bytes_new :len 0⟩⟩⟩
+  ⟨let :name len :type i32 :val ⟨- e s⟩⟩
+  ⟨let :name dst :type Bytes :val ⟨bytes_new :len len⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i len⟩ :body ⦃
+    ⟨bytes_set :buf dst :idx i :val ⟨bytes_get :buf src :idx ⟨+ s i⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  dst
+⦄⟩
+
+⟨fn :name bytes_eq_range :params ⟦(src Bytes) (start i32) (end i32) (target Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< start 0⟩ ⟨> end n⟩ ⟨> start end⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name len :type i32 :val ⟨- end start⟩⟩
+  ⟨when :cond ⟨≠ len ⟨bytes_len :buf target⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i len⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨bytes_get :buf src :idx ⟨+ start i⟩⟩ ⟨bytes_get :buf target :idx i⟩⟩
+          :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name scan_ident_end :params ⟦(src Bytes) (offset i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩ :then ⟨return :val offset⟩⟩
+  ⟨let :name first :type i32 :val ⟨bytes_get :buf src :idx offset⟩⟩
+  ⟨when :cond ⟨¬ ⟨∨ ⟨call :fn is_alpha :args ⟦:ch first⟧⟩ ⟨≡ first '_'⟩⟩⟩
+        :then ⟨return :val offset⟩⟩
+  ⟨let :name i :type i32 :val ⟨+ offset 1⟩⟩
+  ⟨while :cond ⟨∧ ⟨< i n⟩ ⟨call :fn is_ident_cont :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+⟨test :name test_slice_and_ident_scan :body ⦃
+  ⟨let :name s :type Bytes :val b"let foo_1 = bar;"⟩
+  ⟨let :name end1 :type i32 :val ⟨call :fn scan_ident_end :args ⟦:src s :offset 4⟧⟩⟩
+  ⟨let :name copy1 :type Bytes :val ⟨call :fn bytes_slice_copy :args ⟦:src s :start 4 :end end1⟧⟩⟩
+  ⟨∧
+    ⟨≡ end1 9⟩
+    ⟨call :fn bytes_eq :args ⟦:a copy1 :b b"foo_1"⟧⟩
+    ⟨call :fn bytes_eq_range :args ⟦:src s :start 4 :end 9 :target b"foo_1"⟧⟩
+    ⟨¬ ⟨call :fn bytes_eq_range :args ⟦:src s :start 4 :end 9 :target b"foo_2"⟧⟩⟩
+    ⟨≡ ⟨call :fn scan_ident_end :args ⟦:src s :offset 10⟧⟩ 10⟩
+    ⟨≡ ⟨bytes_len :buf ⟨call :fn bytes_slice_copy :args ⟦:src s :start 9 :end 4⟧⟩⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name skip_ws_prefix :params ⟦(src Bytes) (offset i32) (prefix Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset offset⟧⟩⟩
+  ⟨call :fn skip_prefix :args ⟦:src src :offset p :prefix prefix⟧⟩
+⦄⟩
+
+⟨test :name test_skip_ws_prefix :body ⦃
+  ⟨∧
+    ⟨≡ ⟨call :fn skip_ws_prefix :args ⟦:src b"  	⟨fn" :offset 0 :prefix b"⟨fn"⟧⟩ 8⟩
+    ⟨≡ ⟨call :fn skip_ws_prefix :args ⟦:src b"  ⟨let" :offset 0 :prefix b"⟨fn"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn skip_ws_prefix :args ⟦:src b"abc" :offset 0 :prefix b"ab"⟧⟩ 2⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name skip_ws_and_comments :params ⟦(src Bytes) (offset i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val offset⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨cond :cases ⟦
+      (⟨call :fn is_ws :args ⟦:ch ch⟧⟩ ⟨≔ :var i :val ⟨+ i 1⟩⟩)
+      (⟨≡ ch ';'⟩ ⦃
+        ⟨let :name nl :type i32 :val ⟨call :fn find_byte :args ⟦:src src :offset i :target '\n'⟧⟩⟩
+        ⟨if :cond ⟨< nl 0⟩ :then ⟨≔ :var i :val n⟩ :else ⟨≔ :var i :val ⟨+ nl 1⟩⟩⟩
+      ⦄)
+    ⟧ :else ⟨break⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+⟨test :name test_skip_ws_and_comments :body ⦃
+  ⟨let :name s :type Bytes :val b"  ; comment\n\t; second\nfoo"⟩
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws_and_comments :args ⟦:src s :offset 0⟧⟩⟩
+  ⟨let :name eof :type i32 :val ⟨call :fn skip_ws_and_comments :args ⟦:src b"  ; no newline" :offset 0⟧⟩⟩
+  ⟨∧
+    ⟨≡ p 22⟩
+    ⟨call :fn bytes_starts_with :args ⟦:src s :offset p :prefix b"foo"⟧⟩
+    ⟨≡ eof 14⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name bytes_concat :params ⟦(a Bytes) (b Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name na :type i32 :val ⟨bytes_len :buf a⟩⟩
+  ⟨let :name nb :type i32 :val ⟨bytes_len :buf b⟩⟩
+  ⟨let :name dst :type Bytes :val ⟨bytes_new :len ⟨+ na nb⟩⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i na⟩ :body ⦃
+    ⟨bytes_set :buf dst :idx i :val ⟨bytes_get :buf a :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name j :type i32 :val 0⟩
+  ⟨while :cond ⟨< j nb⟩ :body ⦃
+    ⟨bytes_set :buf dst :idx ⟨+ na j⟩ :val ⟨bytes_get :buf b :idx j⟩⟩
+    ⟨≔ :var j :val ⟨+ j 1⟩⟩
+  ⦄⟩
+  dst
+⦄⟩
+
+⟨fn :name bytes_cmp :params ⟦(a Bytes) (b Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name na :type i32 :val ⟨bytes_len :buf a⟩⟩
+  ⟨let :name nb :type i32 :val ⟨bytes_len :buf b⟩⟩
+  ⟨let :name n :type i32 :val ⟨if :cond ⟨< na nb⟩ :then na :else nb⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ca :type i32 :val ⟨bytes_get :buf a :idx i⟩⟩
+    ⟨let :name cb :type i32 :val ⟨bytes_get :buf b :idx i⟩⟩
+    ⟨when :cond ⟨< ca cb⟩ :then ⟨return :val -1⟩⟩
+    ⟨when :cond ⟨> ca cb⟩ :then ⟨return :val 1⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨cond :cases ⟦
+    (⟨< na nb⟩ -1)
+    (⟨> na nb⟩ 1)
+  ⟧ :else 0⟩
+⦄⟩
+
+⟨fn :name bytes_find_sub :params ⟦(src Bytes) (offset i32) (needle Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name ns :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name nn :type i32 :val ⟨bytes_len :buf needle⟩⟩
+  ⟨let :name start :type i32 :val ⟨if :cond ⟨< offset 0⟩ :then 0 :else offset⟩⟩
+  ⟨when :cond ⟨≡ nn 0⟩ :then ⟨return :val ⟨if :cond ⟨≤ start ns⟩ :then start :else -1⟩⟩⟩
+  ⟨when :cond ⟨> ⟨+ start nn⟩ ns⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name limit :type i32 :val ⟨- ns nn⟩⟩
+  ⟨let :name i :type i32 :val start⟩
+  ⟨while :cond ⟨≤ i limit⟩ :body ⦃
+    ⟨when :cond ⟨call :fn bytes_starts_with :args ⟦:src src :offset i :prefix needle⟧⟩
+          :then ⟨return :val i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name bytes_trim :params ⟦(src Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name s :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset 0⟧⟩⟩
+  ⟨let :name e :type i32 :val n⟩
+  ⟨while :cond ⟨∧ ⟨> e s⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx ⟨- e 1⟩⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var e :val ⟨- e 1⟩⟩
+  ⦄⟩
+  ⟨call :fn bytes_slice_copy :args ⟦:src src :start s :end e⟧⟩
+⦄⟩
+
+⟨test :name test_bytes_ext_v28 :body ⦃
+  ⟨let :name c1 :type Bytes :val ⟨call :fn bytes_concat :args ⟦:a b"ai-" :b b"lang"⟧⟩⟩
+  ⟨let :name c2 :type Bytes :val ⟨call :fn bytes_concat :args ⟦:a b"" :b b"ok"⟧⟩⟩
+  ⟨let :name t1 :type Bytes :val ⟨call :fn bytes_trim :args ⟦:src b"  \t hi world \n"⟧⟩⟩
+  ⟨let :name t2 :type Bytes :val ⟨call :fn bytes_trim :args ⟦:src b"   \t"⟧⟩⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a c1 :b b"ai-lang"⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a c2 :b b"ok"⟧⟩
+    ⟨≡ ⟨call :fn bytes_cmp :args ⟦:a b"abc" :b b"abc"⟧⟩ 0⟩
+    ⟨≡ ⟨call :fn bytes_cmp :args ⟦:a b"abc" :b b"abd"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn bytes_cmp :args ⟦:a b"abcd" :b b"abc"⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn bytes_cmp :args ⟦:a b"ab" :b b"abc"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn bytes_find_sub :args ⟦:src b"hello world" :offset 0 :needle b"world"⟧⟩ 6⟩
+    ⟨≡ ⟨call :fn bytes_find_sub :args ⟦:src b"ababab" :offset 1 :needle b"aba"⟧⟩ 2⟩
+    ⟨≡ ⟨call :fn bytes_find_sub :args ⟦:src b"hello" :offset 0 :needle b"xyz"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn bytes_find_sub :args ⟦:src b"abc" :offset 2 :needle b""⟧⟩ 2⟩
+    ⟨call :fn bytes_eq :args ⟦:a t1 :b b"hi world"⟧⟩
+    ⟨≡ ⟨bytes_len :buf t2⟩ 0⟩
   ⟩
 ⦄ :expect true⟩

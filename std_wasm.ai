@@ -6,6 +6,10 @@
 ⟨const :name WASM_SEC_TYPE :type i32 :val 1⟩
 ⟨const :name WASM_SEC_FUNC :type i32 :val 3⟩
 ⟨const :name WASM_SEC_EXPORT :type i32 :val 7⟩
+⟨const :name WASM_SEC_MEM :type i32 :val 5⟩
+⟨const :name WASM_SEC_GLOBAL :type i32 :val 6⟩
+⟨const :name WASM_SEC_DATA :type i32 :val 11⟩
+⟨const :name WASM_EXPORT_MEM :type i32 :val 2⟩
 ⟨const :name WASM_SEC_CODE :type i32 :val 10⟩
 ⟨const :name WASM_EXPORT_FUNC :type i32 :val 0x00⟩
 
@@ -22,6 +26,8 @@
 ⟨const :name WASM_OP_LOCAL_GET :type i32 :val 0x20⟩
 ⟨const :name WASM_OP_LOCAL_SET :type i32 :val 0x21⟩
 ⟨const :name WASM_OP_LOCAL_TEE :type i32 :val 0x22⟩
+⟨const :name WASM_OP_GLOBAL_GET :type i32 :val 0x23⟩
+⟨const :name WASM_OP_GLOBAL_SET :type i32 :val 0x24⟩
 ⟨const :name WASM_OP_I32_CONST :type i32 :val 0x41⟩
 ⟨const :name WASM_OP_I32_EQZ :type i32 :val 0x45⟩
 ⟨const :name WASM_OP_I32_EQ :type i32 :val 0x46⟩
@@ -34,6 +40,17 @@
 ⟨const :name WASM_OP_I32_SUB :type i32 :val 0x6b⟩
 ⟨const :name WASM_OP_I32_MUL :type i32 :val 0x6c⟩
 ⟨const :name WASM_OP_I32_DIV_S :type i32 :val 0x6d⟩
+⟨const :name WASM_OP_RETURN :type i32 :val 0x0f⟩
+⟨const :name WASM_OP_I32_REM_S :type i32 :val 0x6f⟩
+⟨const :name WASM_OP_I32_AND :type i32 :val 0x71⟩
+⟨const :name WASM_OP_I32_OR :type i32 :val 0x72⟩
+⟨const :name WASM_OP_I32_SHL :type i32 :val 0x74⟩
+⟨const :name WASM_OP_I32_SHR_S :type i32 :val 0x75⟩
+⟨const :name WASM_OP_I32_SHR_U :type i32 :val 0x76⟩
+⟨const :name WASM_OP_I32_LOAD :type i32 :val 0x28⟩
+⟨const :name WASM_OP_I32_LOAD8_U :type i32 :val 0x2d⟩
+⟨const :name WASM_OP_I32_STORE :type i32 :val 0x36⟩
+⟨const :name WASM_OP_I32_STORE8 :type i32 :val 0x3a⟩
 
 ⟨fn :name vec_append_bytes :params ⟦(out ByteVec) (src Bytes)⟧ :ret Unit :effects mem :body ⦃
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
@@ -360,5 +377,32 @@
     ⟨≡ WASM_OP_DROP 0x1a⟩
     ⟨call :fn vec_starts_with_at :args ⟦:v out :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩
     ⟨call :fn vec_starts_with_at :args ⟦:v out :offset 8 :prefix b"\x01"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_wasm_extra_ops :body ⦃
+  ⟨∧
+    ⟨≡ WASM_OP_RETURN 0x0f⟩
+    ⟨≡ WASM_OP_I32_REM_S 0x6f⟩
+    ⟨≡ WASM_OP_I32_AND 0x71⟩
+    ⟨≡ WASM_OP_I32_OR 0x72⟩
+    ⟨≡ WASM_OP_I32_SHL 0x74⟩
+    ⟨≡ WASM_OP_I32_SHR_S 0x75⟩
+    ⟨≡ WASM_OP_I32_SHR_U 0x76⟩
+    ⟨≡ WASM_OP_I32_LOAD 0x28⟩
+    ⟨≡ WASM_OP_I32_LOAD8_U 0x2d⟩
+    ⟨≡ WASM_OP_I32_STORE 0x36⟩
+    ⟨≡ WASM_OP_I32_STORE8 0x3a⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_std_wasm_mem_global_consts :body ⦃
+  ⟨∧
+    ⟨≡ WASM_SEC_MEM 5⟩
+    ⟨≡ WASM_SEC_GLOBAL 6⟩
+    ⟨≡ WASM_SEC_DATA 11⟩
+    ⟨≡ WASM_EXPORT_MEM 2⟩
+    ⟨≡ WASM_OP_GLOBAL_GET 0x23⟩
+    ⟨≡ WASM_OP_GLOBAL_SET 0x24⟩
   ⟩
 ⦄ :expect true⟩

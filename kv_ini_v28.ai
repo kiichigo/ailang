@@ -1,0 +1,163 @@
+; kv_ini_v28.ai - Config (key = value) lookup, comparison, and normalization module
+
+⟨import :path b"std_bytes.ai"⟩
+
+⟨struct :name LookupRes :fields ⟦(found bool) (val Bytes)⟧⟩
+
+; Advance past leading ASCII whitespace within [start, end)
+⟨fn :name trim_start :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name i :type i32 :val start⟩
+  ⟨while :cond ⟨∧ ⟨< i end⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+; Retreat past trailing ASCII whitespace within [start, end)
+⟨fn :name trim_end :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name i :type i32 :val end⟩
+  ⟨while :cond ⟨∧ ⟨> i start⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx ⟨- i 1⟩⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+; Find key in multi-line key=value config, returning LookupRes(found, trimmed value)
+⟨fn :name ini_lookup :params ⟦(src Bytes) (key Bytes)⟧ :ret LookupRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name pos :type i32 :val 0⟩
+  ⟨while :cond ⟨< pos n⟩ :body ⦃
+    ⟨let :name nl :type i32 :val ⟨call :fn find_byte :args ⟦:src src :offset pos :target '\n'⟧⟩⟩
+    ⟨let :name line_end :type i32 :val ⟨if :cond ⟨≡ nl -1⟩ :then n :else nl⟩⟩
+    ⟨let :name raw_end :type i32 :val
+      ⟨if :cond ⟨∧ ⟨> line_end pos⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨- line_end 1⟩⟩ '\r'⟩⟩
+        :then ⟨- line_end 1⟩
+        :else line_end⟩⟩
+    ⟨let :name first_nb :type i32 :val ⟨call :fn trim_start :args ⟦:src src :start pos :end raw_end⟧⟩⟩
+    ⟨when :cond ⟨∧ ⟨< first_nb raw_end⟩ ⟨≠ ⟨bytes_get :buf src :idx first_nb⟩ ';'⟩⟩ :then ⦃
+      ⟨let :name eq :type i32 :val ⟨call :fn find_byte :args ⟦:src src :offset first_nb :target '='⟧⟩⟩
+      ⟨when :cond ⟨∧ ⟨≠ eq -1⟩ ⟨< eq raw_end⟩⟩ :then ⦃
+        ⟨let :name k_end :type i32 :val ⟨call :fn trim_end :args ⟦:src src :start first_nb :end eq⟧⟩⟩
+        ⟨when :cond ⟨call :fn bytes_eq_range :args ⟦:src src :start first_nb :end k_end :target key⟧⟩ :then ⦃
+          ⟨let :name v_start :type i32 :val ⟨call :fn trim_start :args ⟦:src src :start ⟨+ eq 1⟩ :end raw_end⟧⟩⟩
+          ⟨let :name v_end :type i32 :val ⟨call :fn trim_end :args ⟦:src src :start v_start :end raw_end⟧⟩⟩
+          ⟨let :name val :type Bytes :val ⟨call :fn bytes_slice_copy :args ⟦:src src :start v_start :end v_end⟧⟩⟩
+          ⟨return :val ⟨new :type LookupRes :fields ⟦:found true :val val⟧⟩⟩
+        ⦄⟩
+      ⦄⟩
+    ⦄⟩
+    ⟨≔ :var pos :val ⟨if :cond ⟨≡ nl -1⟩ :then n :else ⟨+ nl 1⟩⟩⟩
+  ⦄⟩
+  ⟨new :type LookupRes :fields ⟦:found false :val ⟨bytes_new :len 0⟩⟧⟩
+⦄⟩
+
+; Find key and return its trimmed value (empty Bytes if not found)
+⟨fn :name ini_get :params ⟦(src Bytes) (key Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name res :type LookupRes :val ⟨call :fn ini_lookup :args ⟦:src src :key key⟧⟩⟩
+  ⟨get :val res :field val⟩
+⦄⟩
+
+; Compare two keys' trimmed values lexicographically (-1, 0, or 1)
+⟨fn :name ini_cmp_values :params ⟦(src Bytes) (key_a Bytes) (key_b Bytes)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name va :type Bytes :val ⟨call :fn ini_get :args ⟦:src src :key key_a⟧⟩⟩
+  ⟨let :name vb :type Bytes :val ⟨call :fn ini_get :args ⟦:src src :key key_b⟧⟩⟩
+  ⟨call :fn bytes_cmp :args ⟦:a va :b vb⟧⟩
+⦄⟩
+
+; Format a found key and its trimmed value as "key=value" (empty Bytes if not found)
+⟨fn :name ini_format_kv :params ⟦(src Bytes) (key Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name res :type LookupRes :val ⟨call :fn ini_lookup :args ⟦:src src :key key⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field found⟩
+    :then ⟨call :fn bytes_concat :args ⟦
+      :a ⟨call :fn bytes_concat :args ⟦:a key :b b"="⟧⟩
+      :b ⟨get :val res :field val⟩
+    ⟧⟩
+    :else ⟨bytes_new :len 0⟩⟩
+⦄⟩
+
+; --- Tests ---
+
+⟨test :name basic_lookup :body ⦃
+  ⟨let :name cfg :type Bytes :val b"host=localhost\nport=8080\n"⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"host"⟧⟩ :b b"localhost"⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"port"⟧⟩ :b b"8080"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name trim_spaces_and_tabs :body ⦃
+  ⟨let :name cfg :type Bytes :val b"  \t key1 \t = \t  hello world  \t \n\tkey2=  val2\t\r\n"⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"key1"⟧⟩ :b b"hello world"⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"key2"⟧⟩ :b b"val2"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name comments_and_blank_lines :body ⦃
+  ⟨let :name cfg :type Bytes :val b"\n   \n; comment=ignored\n  \t ; indented=comment\nalpha = one\n\r\nbeta = two\n"⟩
+  ⟨∧
+    ⟨∧
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"; comment"⟧⟩ :b b""⟧⟩
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"indented"⟧⟩ :b b""⟧⟩
+    ⟩
+    ⟨∧
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"alpha"⟧⟩ :b b"one"⟧⟩
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"beta"⟧⟩ :b b"two"⟧⟩
+    ⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name missing_key_returns_empty :body ⦃
+  ⟨let :name cfg :type Bytes :val b"a=1\nno_equals_line\nb=2\n"⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"missing"⟧⟩ :b b""⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"no_equals_line"⟧⟩ :b b""⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name value_containing_equals :body ⦃
+  ⟨let :name cfg :type Bytes :val b"token = abc=def== \nquery = a=1&b=2\n"⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"token"⟧⟩ :b b"abc=def=="⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"query"⟧⟩ :b b"a=1&b=2"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name eof_without_trailing_newline :body ⦃
+  ⟨let :name cfg :type Bytes :val b"first = 1\nlast = end_val  "⟩
+  ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"last"⟧⟩ :b b"end_val"⟧⟩
+⦄ :expect true⟩
+
+⟨test :name crlf_without_trailing_newline :body ⦃
+  ⟨let :name cfg :type Bytes :val b"a = foo\r\nb = bar\r"⟩
+  ⟨∧
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"a"⟧⟩ :b b"foo"⟧⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_get :args ⟦:src cfg :key b"b"⟧⟩ :b b"bar"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name compare_values_lt :body ⦃
+  ⟨let :name cfg :type Bytes :val b"a = apple\nb = banana\nc = apple\n"⟩
+  ⟨call :fn ini_cmp_values :args ⟦:src cfg :key_a b"a" :key_b b"b"⟧⟩
+⦄ :expect -1⟩
+
+⟨test :name compare_values_eq :body ⦃
+  ⟨let :name cfg :type Bytes :val b"a = apple\nb = banana\nc =   apple  \n"⟩
+  ⟨call :fn ini_cmp_values :args ⟦:src cfg :key_a b"a" :key_b b"c"⟧⟩
+⦄ :expect 0⟩
+
+⟨test :name compare_values_gt :body ⦃
+  ⟨let :name cfg :type Bytes :val b"a = zebra\nb = banana\n"⟩
+  ⟨call :fn ini_cmp_values :args ⟦:src cfg :key_a b"a" :key_b b"b"⟧⟩
+⦄ :expect 1⟩
+
+⟨test :name format_found_and_missing :body ⦃
+  ⟨let :name cfg :type Bytes :val b"  user  =  alice  \nempty =   \n"⟩
+  ⟨∧
+    ⟨∧
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_format_kv :args ⟦:src cfg :key b"user"⟧⟩ :b b"user=alice"⟧⟩
+      ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_format_kv :args ⟦:src cfg :key b"empty"⟧⟩ :b b"empty="⟧⟩
+    ⟩
+    ⟨call :fn bytes_eq :args ⟦:a ⟨call :fn ini_format_kv :args ⟦:src cfg :key b"nope"⟧⟩ :b b""⟧⟩
+  ⟩
+⦄ :expect true⟩

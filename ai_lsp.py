@@ -71,11 +71,16 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
         while i < n:
             c = src[i]
             if c == "'":
-                # Skip char literal (including escaped)
-                i += 2 if (i + 1 < n and src[i + 1] == '\\') else 1
-                while i < n and src[i] != "'":
+                # Skip char literal (handles 'a', ''' unescaped, and '\x' escaped like '\'' and '\\')
+                if i + 1 < n and src[i + 1] == '\\':
+                    i += 4
+                elif i + 2 < n and src[i + 2] == "'":
+                    i += 3
+                else:
                     i += 1
-                i += 1
+                    while i < n and src[i] != "'":
+                        i += 1
+                    i += 1
                 continue
             elif c == 'b' and i + 1 < n and src[i + 1] == '"':
                 # Skip b"..." literal
@@ -427,6 +432,89 @@ def cmd_delete(path: str, sym_name: str, wasm_out: str):
     print(json.dumps({"ok": True, "action": "deleted", "symbol": sym_name, "committed": True, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
 
 
+def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bool = True):
+    """Atomically apply multiple symbol upserts/deletes from a JSON manifest.
+    Manifest format: [{"symbol": "name", "code": "..."} | {"symbol": "name", "file": "..."} | {"symbol": "name", "delete": true}, ...]
+    """
+    raw = sys.stdin.read() if manifest_path == '-' else open(manifest_path, 'r', encoding='utf-8').read()
+    try:
+        ops = json.loads(raw)
+        if not isinstance(ops, list) or not ops:
+            raise ValueError("Manifest must be a non-empty JSON list")
+    except Exception as e:
+        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": str(e)}}, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(path, 'r', encoding='utf-8') as f:
+        new_src = f.read()
+
+    applied = []
+    for idx, op in enumerate(ops):
+        if not isinstance(op, dict) or "symbol" not in op:
+            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
+            sys.exit(1)
+        sym_name = op["symbol"]
+        if op.get("delete"):
+            items = extract_top_level_spans(new_src)
+            matches = [it for it in items if it["name"] == sym_name]
+            if not matches:
+                print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
+                sys.exit(1)
+            it = matches[0]
+            new_src = (new_src[:it["start"]].rstrip() + "\n\n" + new_src[it["end"]:].lstrip()).strip() + "\n"
+            applied.append({"symbol": sym_name, "action": "deleted"})
+            continue
+
+        if "code" in op:
+            snippet = op["code"].strip()
+        elif "file" in op:
+            with open(op["file"], 'r', encoding='utf-8') as sf:
+                snippet = sf.read().strip()
+        else:
+            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} ('{sym_name}') must provide 'code', 'file', or 'delete': true"}}, ensure_ascii=False))
+            sys.exit(1)
+
+        try:
+            snip_items = extract_top_level_spans(snippet)
+            if len(snip_items) != 1:
+                raise ValueError(f"Snippet for '{sym_name}' must contain exactly 1 top-level form, found {len(snip_items)}")
+            if snip_items[0]["name"] != sym_name:
+                print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_SYMBOL_MISMATCH", "message": f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'"}}, ensure_ascii=False))
+                sys.exit(1)
+        except Exception as e:
+            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
+            sys.exit(1)
+
+        existing = extract_top_level_spans(new_src)
+        matches = [it for it in existing if it["name"] == sym_name]
+        if matches:
+            it = matches[0]
+            new_src = new_src[:it["start"]] + snippet + new_src[it["end"]:]
+            applied.append({"symbol": sym_name, "action": "updated"})
+        else:
+            new_src = new_src.rstrip() + "\n\n" + snippet + "\n"
+            applied.append({"symbol": sym_name, "action": "inserted"})
+
+    try:
+        wasm, test_names = comp.check_and_compile(new_src, base_dir=os.path.dirname(os.path.abspath(path)))
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(wasm_out, 'wb') as f:
+        f.write(wasm)
+    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    if not test_res.get("all_passed", False):
+        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(new_src)
+
+    print(json.dumps({"ok": True, "committed": True, "applied": applied, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'symbols':
@@ -437,6 +525,10 @@ if __name__ == '__main__':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]
         cmd_upsert(args[0], args[1], args[2], args[3], run_tests=do_test)
+    elif cmd == 'batch-upsert':
+        args = [a for a in sys.argv[2:] if a != '--no-test']
+        do_test = '--no-test' not in sys.argv[2:]
+        cmd_batch_upsert(args[0], args[1], args[2], run_tests=do_test)
     elif cmd == 'delete':
         cmd_delete(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == 'check':
@@ -444,5 +536,5 @@ if __name__ == '__main__':
     elif cmd == 'test':
         cmd_test(sys.argv[2], sys.argv[3])
     else:
-        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|delete|test] ...", file=sys.stderr)
+        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|delete|test] ...", file=sys.stderr)
         sys.exit(1)

@@ -117,3 +117,78 @@
     ⟨≡ ⟨get :val r3 :field next⟩ 0⟩
   ⟩
 ⦄ :expect true⟩
+
+⟨fn :name hex_val :params ⟦(ch i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨cond :cases ⟦
+    (⟨in_range :val ch :lo '0' :hi '9'⟩ ⟨- ch '0'⟩)
+    (⟨in_range :val ch :lo 'a' :hi 'f'⟩ ⟨+ ⟨- ch 'a'⟩ 10⟩)
+    (⟨in_range :val ch :lo 'A' :hi 'F'⟩ ⟨+ ⟨- ch 'A'⟩ 10⟩)
+  ⟧ :else -1⟩
+⦄⟩
+
+⟨fn :name parse_int_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name neg :type bool :val false⟩
+  ⟨let :name i :type i32 :val offset⟩
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ '-'⟩ :then ⦃
+    ⟨≔ :var neg :val true⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨≥ i n⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨let :name base :type i32 :val 10⟩
+  ⟨when :cond ⟨∧ ⟨≡ ⟨bytes_get :buf src :idx i⟩ '0'⟩ ⟨< ⟨+ i 1⟩ n⟩⟩ :then ⦃
+    ⟨let :name pfx :type i32 :val ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩⟩
+    ⟨cond :cases ⟦
+      (⟨∨ ⟨≡ pfx 'x'⟩ ⟨≡ pfx 'X'⟩⟩ ⦃ ⟨≔ :var base :val 16⟩ ⟨≔ :var i :val ⟨+ i 2⟩⟩ ⦄)
+      (⟨∨ ⟨≡ pfx 'b'⟩ ⟨≡ pfx 'B'⟩⟩ ⦃ ⟨≔ :var base :val 2⟩ ⟨≔ :var i :val ⟨+ i 2⟩⟩ ⦄)
+    ⟧ :else unit⟩
+  ⦄⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨let :name digits :type i32 :val 0⟩
+  ⟨let :name prev_us :type bool :val false⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨if :cond ⟨≡ ch '_'⟩
+        :then ⦃
+          ⟨when :cond ⟨∨ ⟨≡ digits 0⟩ prev_us⟩
+                :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+          ⟨≔ :var prev_us :val true⟩
+          ⟨≔ :var i :val ⟨+ i 1⟩⟩
+        ⦄
+        :else ⦃
+          ⟨let :name d :type i32 :val ⟨call :fn hex_val :args ⟦:ch ch⟧⟩⟩
+          ⟨when :cond ⟨∨ ⟨< d 0⟩ ⟨≥ d base⟩⟩ :then ⟨break⟩⟩
+          ⟨≔ :var acc :val ⟨+ ⟨* acc base⟩ d⟩⟩
+          ⟨≔ :var digits :val ⟨+ digits 1⟩⟩
+          ⟨≔ :var prev_us :val false⟩
+          ⟨≔ :var i :val ⟨+ i 1⟩⟩
+        ⦄⟩
+  ⦄⟩
+  ⟨when :cond ⟨∨ ⟨≡ digits 0⟩ prev_us⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
+  ⟨new :type ParseRes :fields ⟦:ok true :val ⟨if :cond neg :then ⟨- 0 acc⟩ :else acc⟩ :next i⟧⟩
+⦄⟩
+
+⟨test :name test_std_num_parse_int_res :body ⦃
+  ⟨let :name r1 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"0xe2," :offset 0⟧⟩⟩
+  ⟨let :name r2 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"0b1010_0101" :offset 0⟧⟩⟩
+  ⟨let :name r3 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"-1_000 " :offset 0⟧⟩⟩
+  ⟨let :name r4 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"1__0" :offset 0⟧⟩⟩
+  ⟨let :name r5 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"0x_1" :offset 0⟧⟩⟩
+  ⟨let :name r6 :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src b"10_" :offset 0⟧⟩⟩
+  ⟨∧
+    ⟨get :val r1 :field ok⟩
+    ⟨≡ ⟨get :val r1 :field val⟩ 0xe2⟩
+    ⟨≡ ⟨get :val r1 :field next⟩ 4⟩
+    ⟨get :val r2 :field ok⟩
+    ⟨≡ ⟨get :val r2 :field val⟩ 0xa5⟩
+    ⟨get :val r3 :field ok⟩
+    ⟨≡ ⟨get :val r3 :field val⟩ -1000⟩
+    ⟨¬ ⟨get :val r4 :field ok⟩⟩
+    ⟨¬ ⟨get :val r5 :field ok⟩⟩
+    ⟨¬ ⟨get :val r6 :field ok⟩⟩
+  ⟩
+⦄ :expect true⟩
