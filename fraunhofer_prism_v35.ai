@@ -1,0 +1,646 @@
+; Solar Spectrum & Fraunhofer Absorption Lines via Prism Dispersion (AI-Lang Phase 35)
+; 100% i32 fixed-point (FP = 1024), zero floating point, using mul_div & auto memory.grow.
+; Real 2D Snell-law refraction through an equilateral 60° flint-glass prism with Cauchy dispersion.
+; Renders a 2-zone optical bench + high-resolution spectrograph bar with intensity dip curve.
+; Exports render_fraunhofer(width, height) -> Bytes (binary PPM P6).
+
+⟨const :name FP :type i32 :val 1024⟩
+⟨const :name MAX_ISQRT :type i32 :val 46340⟩
+⟨const :name WL_MIN :type i32 :val 3900⟩
+⟨const :name WL_MAX :type i32 :val 7000⟩
+⟨const :name N_RAYS :type i32 :val 240⟩
+
+; --- Structs ---
+⟨struct :name Vec2 :fields ⟦(x i32) (y i32)⟧⟩
+⟨struct :name Color :fields ⟦(r i32) (g i32) (b i32)⟧⟩
+⟨struct :name PrismRay :fields ⟦
+  (ok i32)
+  (x1 i32) (y1 i32)
+  (x2 i32) (y2 i32)
+  (dx i32) (dy i32)
+  (sy i32)
+⟧⟩
+
+; --- Pure Integer & Fixed-Point Math ---
+⟨fn :name abs_i :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< x 0⟩ :then ⟨- 0 x⟩ :else x⟩
+⦄⟩
+
+⟨fn :name min_i :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name max_i :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨> a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name clamp_i :params ⟦(x i32) (lo i32) (hi i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨cond :cases ⟦
+    (⟨< x lo⟩ lo)
+    (⟨> x hi⟩ hi)
+  ⟧ :else x⟩
+⦄⟩
+
+⟨fn :name isqrt :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≤ n 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨when :cond ⟨≡ n 1⟩ :then ⟨return :val 1⟩⟩
+  ⟨let :name lo :type i32 :val 1⟩
+  ⟨let :name hi :type i32 :val ⟨call :fn min_i :args ⟦:a n :b MAX_ISQRT⟧⟩⟩
+  ⟨let :name ans :type i32 :val 1⟩
+  ⟨while :cond ⟨≤ lo hi⟩ :body ⦃
+    ⟨let :name mid :type i32 :val ⟨+ lo ⟨/ ⟨- hi lo⟩ 2⟩⟩⟩
+    ⟨let :name sq :type i32 :val ⟨* mid mid⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ sq n⟩ ⟨return :val mid⟩)
+      (⟨< sq n⟩ ⦃
+        ⟨≔ :var ans :val mid⟩
+        ⟨≔ :var lo :val ⟨+ mid 1⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨≔ :var hi :val ⟨- mid 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ans
+⦄⟩
+
+⟨fn :name mul_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨mul_div :a a :b b :d FP⟩
+⦄⟩
+
+⟨fn :name div_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨≡ b 0⟩
+    :then 0
+    :else ⟨mul_div :a a :b FP :d b⟩⟩
+⦄⟩
+
+; --- Solar Spectrum Physics ---
+; Cauchy dispersion for flint glass (artistically boosted slightly for textbook-clear fan):
+; n(wl) = 1.54 + 54000 / wl_nm^2 -> 390nm ≈ 1.895, 550nm ≈ 1.718, 700nm ≈ 1.650
+⟨fn :name prism_ior :params ⟦(wl_x10 i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name wl_nm :type i32 :val ⟨/ wl_x10 10⟩⟩
+  ⟨let :name sq :type i32 :val ⟨* wl_nm wl_nm⟩⟩
+  ⟨let :name disp :type i32 :val ⟨mul_div :a 48000 :b FP :d sq⟩⟩
+  ⟨+ 1413 disp⟩
+⦄⟩
+
+; Single Fraunhofer absorption notch transmission in 0..FP
+; Uses crisp Lorentzian-like profile: 1 - depth / (1 + (d / hw)^2)
+⟨fn :name notch_trans :params ⟦(wl_x10 i32) (center i32) (hw i32) (depth_fp i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name d :type i32 :val ⟨call :fn abs_i :args ⟦:x ⟨- wl_x10 center⟩⟧⟩⟩
+  ⟨when :cond ⟨> d ⟨* hw 5⟩⟩ :then ⟨return :val FP⟩⟩
+  ⟨let :name denom :type i32 :val ⟨+ ⟨* hw hw⟩ ⟨* d d⟩⟩⟩
+  ⟨let :name att :type i32 :val ⟨mul_div :a depth_fp :b ⟨* hw hw⟩ :d denom⟩⟩
+  ⟨call :fn clamp_i :args ⟦:x ⟨- FP att⟩ :lo 0 :hi FP⟧⟩
+⦄⟩
+
+; Solar blackbody-like continuum (5778K inspired smooth envelope peaking near 510-540nm)
+⟨fn :name solar_continuum :params ⟦(wl_x10 i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name t :type i32 :val ⟨mul_div :a ⟨- wl_x10 5200⟩ :b FP :d 1850⟩⟩
+  ⟨let :name t2 :type i32 :val ⟨call :fn mul_s :args ⟦:a t :b t⟧⟩⟩
+  ⟨let :name env :type i32 :val ⟨- FP ⟨mul_div :a t2 :b 520 :d FP⟩⟩⟩
+  ⟨call :fn clamp_i :args ⟦:x env :lo 320 :hi FP⟧⟩
+⦄⟩
+
+; Full solar spectral radiance at wl_x10 (tenths of nm) with iconic Fraunhofer lines
+⟨fn :name solar_intensity :params ⟦(wl_x10 i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name lum :type i32 :val ⟨call :fn solar_continuum :args ⟦:wl_x10 wl_x10⟧⟩⟩
+  ; K (393.4 nm, Ca II)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 3934 :hw 16 :depth_fp 980⟧⟩⟧⟩⟩
+  ; H (396.8 nm, Ca II)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 3968 :hw 14 :depth_fp 960⟧⟩⟧⟩⟩
+  ; h (410.2 nm, H-delta)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 4102 :hw 9 :depth_fp 820⟧⟩⟧⟩⟩
+  ; g (422.7 nm, Ca I)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 4227 :hw 7 :depth_fp 660⟧⟩⟧⟩⟩
+  ; G (430.8 nm, Fe / CH)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 4308 :hw 12 :depth_fp 920⟧⟩⟧⟩⟩
+  ; F (486.1 nm, H-beta)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 4861 :hw 10 :depth_fp 950⟧⟩⟧⟩⟩
+  ; b (518.4 nm, Mg I triplet)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 5184 :hw 11 :depth_fp 940⟧⟩⟧⟩⟩
+  ; E (527.0 nm, Fe I)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 5270 :hw 8 :depth_fp 810⟧⟩⟧⟩⟩
+  ; D doublet (589.0 & 589.6 nm, Na I)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 5890 :hw 8 :depth_fp 960⟧⟩⟧⟩⟩
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 5896 :hw 8 :depth_fp 920⟧⟩⟧⟩⟩
+  ; a (627.7 nm, O2 telluric)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 6277 :hw 7 :depth_fp 520⟧⟩⟧⟩⟩
+  ; C (656.3 nm, H-alpha)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 6563 :hw 11 :depth_fp 970⟧⟩⟧⟩⟩
+  ; B (686.7 nm, O2 atmospheric band)
+  ⟨≔ :var lum :val ⟨call :fn mul_s :args ⟦:a lum :b ⟨call :fn notch_trans :args ⟦:wl_x10 wl_x10 :center 6867 :hw 10 :depth_fp 860⟧⟩⟧⟩⟩
+  lum
+⦄⟩
+
+; Smooth visible spectrum RGB mapping (Bruton-style, pure i32 0..FP)
+⟨fn :name wl_to_rgb :params ⟦(wl_x10 i32) (out Color)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name r :type i32 :val 0⟩
+  ⟨let :name g :type i32 :val 0⟩
+  ⟨let :name b :type i32 :val 0⟩
+  ⟨cond :cases ⟦
+    (⟨< wl_x10 4400⟩ ⦃
+      ⟨≔ :var r :val ⟨mul_div :a ⟨- 4400 wl_x10⟩ :b FP :d 550⟩⟩
+      ⟨≔ :var g :val 0⟩
+      ⟨≔ :var b :val FP⟩
+    ⦄)
+    (⟨< wl_x10 4900⟩ ⦃
+      ⟨≔ :var r :val 0⟩
+      ⟨≔ :var g :val ⟨mul_div :a ⟨- wl_x10 4400⟩ :b FP :d 500⟩⟩
+      ⟨≔ :var b :val FP⟩
+    ⦄)
+    (⟨< wl_x10 5100⟩ ⦃
+      ⟨≔ :var r :val 0⟩
+      ⟨≔ :var g :val FP⟩
+      ⟨≔ :var b :val ⟨mul_div :a ⟨- 5100 wl_x10⟩ :b FP :d 200⟩⟩
+    ⦄)
+    (⟨< wl_x10 5800⟩ ⦃
+      ⟨≔ :var r :val ⟨mul_div :a ⟨- wl_x10 5100⟩ :b FP :d 700⟩⟩
+      ⟨≔ :var g :val FP⟩
+      ⟨≔ :var b :val 0⟩
+    ⦄)
+    (⟨< wl_x10 6450⟩ ⦃
+      ⟨≔ :var r :val FP⟩
+      ⟨≔ :var g :val ⟨mul_div :a ⟨- 6450 wl_x10⟩ :b FP :d 650⟩⟩
+      ⟨≔ :var b :val 0⟩
+    ⦄)
+  ⟧ :else ⦃
+    ⟨≔ :var r :val FP⟩
+    ⟨≔ :var g :val 0⟩
+    ⟨≔ :var b :val 0⟩
+  ⦄⟩
+
+  ; Gentle visual edge falloff at far violet/red limits (keeps K/H & B visible!)
+  ⟨let :name f :type i32 :val FP⟩
+  ⟨cond :cases ⟦
+    (⟨< wl_x10 4150⟩ ⦃
+      ⟨≔ :var f :val ⟨+ 480 ⟨mul_div :a ⟨- wl_x10 3850⟩ :b 544 :d 300⟩⟩⟩
+    ⦄)
+    (⟨> wl_x10 6600⟩ ⦃
+      ⟨≔ :var f :val ⟨+ 460 ⟨mul_div :a ⟨- 7100 wl_x10⟩ :b 564 :d 500⟩⟩⟩
+    ⦄)
+  ⟧ :else unit⟩
+  ⟨≔ :var f :val ⟨call :fn clamp_i :args ⟦:x f :lo 420 :hi FP⟧⟩⟩
+
+  ⟨set :val out :field r :to ⟨call :fn clamp_i :args ⟦:x ⟨call :fn mul_s :args ⟦:a r :b f⟧⟩ :lo 0 :hi FP⟧⟩⟩
+  ⟨set :val out :field g :to ⟨call :fn clamp_i :args ⟦:x ⟨call :fn mul_s :args ⟦:a g :b f⟧⟩ :lo 0 :hi FP⟧⟩⟩
+  ⟨set :val out :field b :to ⟨call :fn clamp_i :args ⟦:x ⟨call :fn mul_s :args ⟦:a b :b f⟧⟩ :lo 0 :hi FP⟧⟩⟩
+⦄⟩
+
+; --- 2D Snell-Law Prism Ray Tracer ---
+; Equilateral 60° prism centered near (262, 122), side ≈ 140 px:
+;   Apex A = (262, 54)
+;   Left bottom B = (192, 175)
+;   Right bottom C = (332, 175)
+; Incident horizontal beam from left at y_in = 126 (hits face AB cleanly)
+; Unit outward normal of AB: (-sqrt(3)/2, -1/2) = (-887, -512)
+; Unit outward normal of AC: (+sqrt(3)/2, -1/2) = (+887, -512)
+⟨const :name PR_AX :type i32 :val 262⟩
+⟨const :name PR_AY :type i32 :val 54⟩
+⟨const :name PR_BX :type i32 :val 192⟩
+⟨const :name PR_BY :type i32 :val 175⟩
+⟨const :name PR_CX :type i32 :val 332⟩
+⟨const :name PR_CY :type i32 :val 175⟩
+⟨const :name BEAM_Y :type i32 :val 96⟩
+⟨const :name SCREEN_X :type i32 :val 484⟩
+
+; 2D Snell refraction: incident unit (dx, dy), unit normal (nx, ny) pointing INTO incoming medium,
+; eta = n1 / n2 (fixed-point FP). Writes refracted unit vector to out. Returns 1 ok, 0 TIR.
+⟨fn :name refract_2d :params ⟦(dx i32) (dy i32) (nx i32) (ny i32) (eta i32) (out Vec2)⟧ :ret i32 :effects mem :body ⦃
+  ; cos_i = -(d . n)
+  ⟨let :name dot :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a dx :b nx⟧⟩ ⟨call :fn mul_s :args ⟦:a dy :b ny⟧⟩⟩⟩
+  ⟨let :name cos_i :type i32 :val ⟨- 0 dot⟩⟩
+  ⟨let :name sin2_i :type i32 :val ⟨call :fn max_i :args ⟦:a 0 :b ⟨- FP ⟨call :fn mul_s :args ⟦:a cos_i :b cos_i⟧⟩⟩⟧⟩⟩
+  ⟨let :name eta2 :type i32 :val ⟨call :fn mul_s :args ⟦:a eta :b eta⟧⟩⟩
+  ⟨let :name sin2_t :type i32 :val ⟨call :fn mul_s :args ⟦:a eta2 :b sin2_i⟧⟩⟩
+  ⟨when :cond ⟨≥ sin2_t FP⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name cos_t :type i32 :val ⟨call :fn isqrt :args ⟦:n ⟨* ⟨- FP sin2_t⟩ FP⟩⟧⟩⟩
+  ⟨let :name k :type i32 :val ⟨- ⟨call :fn mul_s :args ⟦:a eta :b cos_i⟧⟩ cos_t⟩⟩
+  ⟨let :name rx :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a eta :b dx⟧⟩ ⟨call :fn mul_s :args ⟦:a k :b nx⟧⟩⟩⟩
+  ⟨let :name ry :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a eta :b dy⟧⟩ ⟨call :fn mul_s :args ⟦:a k :b ny⟧⟩⟩⟩
+  ; Normalize gently
+  ⟨let :name len :type i32 :val ⟨call :fn isqrt :args ⟦:n ⟨+ ⟨* rx rx⟩ ⟨* ry ry⟩⟩⟧⟩⟩
+  ⟨when :cond ⟨≡ len 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨set :val out :field x :to ⟨mul_div :a rx :b FP :d len⟩⟩
+  ⟨set :val out :field y :to ⟨mul_div :a ry :b FP :d len⟩⟩
+  1
+⦄⟩
+
+; Trace one wavelength horizontal ray (beam slightly angled upward -8 deg to sit near min deviation)
+⟨fn :name trace_prism_ray :params ⟦(wl_x10 i32) (res PrismRay) (tmp Vec2)⟧ :ret Unit :effects mem :body ⦃
+  ; Entry point on face AB at y = BEAM_Y (all coords scaled by FP)
+  ; AB goes from A(262,54) to B(192,175): dx=-70, dy=121
+  ⟨let :name t_ab :type i32 :val ⟨mul_div :a ⟨- BEAM_Y PR_AY⟩ :b FP :d ⟨- PR_BY PR_AY⟩⟩⟩
+  ⟨let :name x1 :type i32 :val ⟨+ ⟨* PR_AX FP⟩ ⟨mul_div :a ⟨* ⟨- PR_BX PR_AX⟩ FP⟩ :b t_ab :d FP⟩⟩⟩
+  ⟨let :name y1 :type i32 :val ⟨* BEAM_Y FP⟩⟩
+
+  ; Incident direction: slight upward tilt (angle ~ -10°): (1008, -178)
+  ⟨let :name in_dx :type i32 :val 920⟩
+  ⟨let :name in_dy :type i32 :val -448⟩
+
+  ; Outward normal of AB: (-887, -512)
+  ⟨let :name ior :type i32 :val ⟨call :fn prism_ior :args ⟦:wl_x10 wl_x10⟧⟩⟩
+  ⟨let :name eta1 :type i32 :val ⟨call :fn div_s :args ⟦:a FP :b ior⟧⟩⟩
+  ⟨let :name ok1 :type i32 :val ⟨call :fn refract_2d :args ⟦
+    :dx in_dx :dy in_dy :nx -887 :ny -512 :eta eta1 :out tmp
+  ⟧⟩⟩
+  ⟨when :cond ⟨≡ ok1 0⟩ :then ⦃
+    ⟨set :val res :field ok :to 0⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+  ⟨let :name d1x :type i32 :val ⟨get :val tmp :field x⟩⟩
+  ⟨let :name d1y :type i32 :val ⟨get :val tmp :field y⟩⟩
+
+  ; Intersect internal ray (x1, y1) + s*(d1x, d1y) with right face AC:
+  ; AC: A(262,54) -> C(332,175), outward normal n_ac = (887, -512)
+  ⟨let :name ax_fp :type i32 :val ⟨* PR_AX FP⟩⟩
+  ⟨let :name ay_fp :type i32 :val ⟨* PR_AY FP⟩⟩
+  ⟨let :name num :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a ⟨- ax_fp x1⟩ :b 887⟧⟩
+                                  ⟨call :fn mul_s :args ⟦:a ⟨- ay_fp y1⟩ :b -512⟧⟩⟩⟩
+  ⟨let :name den :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a d1x :b 887⟧⟩
+                                  ⟨call :fn mul_s :args ⟦:a d1y :b -512⟧⟩⟩⟩
+  ⟨when :cond ⟨≤ den 0⟩ :then ⦃
+    ⟨set :val res :field ok :to 0⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+  ⟨let :name s :type i32 :val ⟨call :fn div_s :args ⟦:a num :b den⟧⟩⟩
+  ⟨let :name x2 :type i32 :val ⟨+ x1 ⟨call :fn mul_s :args ⟦:a d1x :b s⟧⟩⟩⟩
+  ⟨let :name y2 :type i32 :val ⟨+ y1 ⟨call :fn mul_s :args ⟦:a d1y :b s⟧⟩⟩⟩
+
+  ; Exit refraction glass -> air (inward normal of AC is (-887, +512))
+  ⟨let :name ok2 :type i32 :val ⟨call :fn refract_2d :args ⟦
+    :dx d1x :dy d1y :nx -887 :ny 512 :eta ior :out tmp
+  ⟧⟩⟩
+  ⟨when :cond ⟨≡ ok2 0⟩ :then ⦃
+    ⟨set :val res :field ok :to 0⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+  ⟨let :name d2x :type i32 :val ⟨get :val tmp :field x⟩⟩
+  ⟨let :name d2y :type i32 :val ⟨get :val tmp :field y⟩⟩
+  ⟨when :cond ⟨≤ d2x 50⟩ :then ⦃
+    ⟨set :val res :field ok :to 0⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+
+  ; Intersect exit ray with vertical screen at x = SCREEN_X
+  ⟨let :name s2 :type i32 :val ⟨call :fn div_s :args ⟦:a ⟨- ⟨* SCREEN_X FP⟩ x2⟩ :b d2x⟧⟩⟩
+  ⟨let :name sy :type i32 :val ⟨+ y2 ⟨call :fn mul_s :args ⟦:a d2y :b s2⟧⟩⟩⟩
+
+  ⟨set :val res :field ok :to 1⟩
+  ⟨set :val res :field x1 :to x1⟩
+  ⟨set :val res :field y1 :to y1⟩
+  ⟨set :val res :field x2 :to x2⟩
+  ⟨set :val res :field y2 :to y2⟩
+  ⟨set :val res :field dx :to d2x⟩
+  ⟨set :val res :field dy :to d2y⟩
+  ⟨set :val res :field sy :to sy⟩
+⦄⟩
+
+; --- Framebuffer Helpers ---
+⟨fn :name add_px :params ⟦(fb List<i32>) (w i32) (h i32) (x i32) (y i32) (r i32) (g i32) (b i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨∨ ⟨< x 0⟩ ⟨≥ x w⟩ ⟨< y 0⟩ ⟨≥ y h⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name idx :type i32 :val ⟨* ⟨+ ⟨* y w⟩ x⟩ 3⟩⟩
+  ⟨list_set :list fb :idx idx :val ⟨+ ⟨list_get :list fb :idx idx⟩ r⟩⟩
+  ⟨list_set :list fb :idx ⟨+ idx 1⟩ :val ⟨+ ⟨list_get :list fb :idx ⟨+ idx 1⟩⟩ g⟩⟩
+  ⟨list_set :list fb :idx ⟨+ idx 2⟩ :val ⟨+ ⟨list_get :list fb :idx ⟨+ idx 2⟩⟩ b⟩⟩
+⦄⟩
+
+⟨fn :name blend_px :params ⟦(fb List<i32>) (w i32) (h i32) (x i32) (y i32) (r i32) (g i32) (b i32) (alpha_fp i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨∨ ⟨< x 0⟩ ⟨≥ x w⟩ ⟨< y 0⟩ ⟨≥ y h⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name inv :type i32 :val ⟨- FP alpha_fp⟩⟩
+  ⟨let :name idx :type i32 :val ⟨* ⟨+ ⟨* y w⟩ x⟩ 3⟩⟩
+  ⟨list_set :list fb :idx idx :val ⟨+ ⟨call :fn mul_s :args ⟦:a ⟨list_get :list fb :idx idx⟩ :b inv⟧⟩ ⟨call :fn mul_s :args ⟦:a r :b alpha_fp⟧⟩⟩⟩
+  ⟨list_set :list fb :idx ⟨+ idx 1⟩ :val ⟨+ ⟨call :fn mul_s :args ⟦:a ⟨list_get :list fb :idx ⟨+ idx 1⟩⟩ :b inv⟧⟩ ⟨call :fn mul_s :args ⟦:a g :b alpha_fp⟧⟩⟩⟩
+  ⟨list_set :list fb :idx ⟨+ idx 2⟩ :val ⟨+ ⟨call :fn mul_s :args ⟦:a ⟨list_get :list fb :idx ⟨+ idx 2⟩⟩ :b inv⟧⟩ ⟨call :fn mul_s :args ⟦:a b :b alpha_fp⟧⟩⟩⟩
+⦄⟩
+
+; Draw thick anti-aliased additive line segment (fixed-point endpoints in pixel*FP)
+⟨fn :name draw_aa_seg :params ⟦
+  (fb List<i32>) (w i32) (h i32)
+  (ax i32) (ay i32) (bx i32) (by i32)
+  (half_w_fp i32) (r i32) (g i32) (b i32)
+⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name min_x :type i32 :val ⟨call :fn max_i :args ⟦:a 0 :b ⟨- ⟨/ ⟨call :fn min_i :args ⟦:a ax :b bx⟧⟩ FP⟩ 2⟩⟧⟩⟩
+  ⟨let :name max_x :type i32 :val ⟨call :fn min_i :args ⟦:a ⟨- w 1⟩ :b ⟨+ ⟨/ ⟨call :fn max_i :args ⟦:a ax :b bx⟧⟩ FP⟩ 2⟩⟧⟩⟩
+  ⟨let :name min_y :type i32 :val ⟨call :fn max_i :args ⟦:a 0 :b ⟨- ⟨/ ⟨call :fn min_i :args ⟦:a ay :b by⟧⟩ FP⟩ 4⟩⟧⟩⟩
+  ⟨let :name max_y :type i32 :val ⟨call :fn min_i :args ⟦:a ⟨- h 1⟩ :b ⟨+ ⟨/ ⟨call :fn max_i :args ⟦:a ay :b by⟧⟩ FP⟩ 4⟩⟧⟩⟩
+  ⟨let :name vx :type i32 :val ⟨- bx ax⟩⟩
+  ⟨let :name vy :type i32 :val ⟨- by ay⟩⟩
+  ⟨when :cond ⟨∧ ⟨≡ vx 0⟩ ⟨≡ vy 0⟩⟩ :then ⟨return :val unit⟩⟩
+
+  ; For speed, step per column x and evaluate vertical slice near segment y
+  ⟨let :name px :type i32 :val min_x⟩
+  ⟨while :cond ⟨≤ px max_x⟩ :body ⦃
+    ⟨let :name pxfp :type i32 :val ⟨+ ⟨* px FP⟩ 512⟩⟩
+    ⟨when :cond ⟨≠ vx 0⟩ :then ⦃
+      ⟨let :name t :type i32 :val ⟨call :fn div_s :args ⟦:a ⟨- pxfp ax⟩ :b vx⟧⟩⟩
+      ⟨when :cond ⟨∧ ⟨≥ t -10⟩ ⟨≤ t 1034⟩⟩ :then ⦃
+        ⟨let :name tc :type i32 :val ⟨call :fn clamp_i :args ⟦:x t :lo 0 :hi FP⟧⟩⟩
+        ⟨let :name cy :type i32 :val ⟨+ ay ⟨call :fn mul_s :args ⟦:a vy :b tc⟧⟩⟩⟩
+        ⟨let :name y_lo :type i32 :val ⟨call :fn max_i :args ⟦:a min_y :b ⟨- ⟨/ cy FP⟩ 4⟩⟧⟩⟩
+        ⟨let :name y_hi :type i32 :val ⟨call :fn min_i :args ⟦:a max_y :b ⟨+ ⟨/ cy FP⟩ 4⟩⟧⟩⟩
+        ⟨let :name py :type i32 :val y_lo⟩
+        ⟨while :cond ⟨≤ py y_hi⟩ :body ⦃
+          ⟨let :name dy :type i32 :val ⟨call :fn abs_i :args ⟦:x ⟨- ⟨+ ⟨* py FP⟩ 512⟩ cy⟩⟧⟩⟩
+          ⟨when :cond ⟨< dy half_w_fp⟩ :then ⦃
+            ⟨let :name wgt :type i32 :val ⟨- FP ⟨call :fn div_s :args ⟦:a dy :b half_w_fp⟧⟩⟩⟩
+            ⟨call :fn add_px :args ⟦
+              :fb fb :w w :h h :x px :y py
+              :r ⟨call :fn mul_s :args ⟦:a r :b wgt⟧⟩
+              :g ⟨call :fn mul_s :args ⟦:a g :b wgt⟧⟩
+              :b ⟨call :fn mul_s :args ⟦:a b :b wgt⟧⟩
+            ⟧⟩
+          ⦄⟩
+          ⟨≔ :var py :val ⟨+ py 1⟩⟩
+        ⦄⟩
+      ⦄⟩
+    ⦄⟩
+    ⟨≔ :var px :val ⟨+ px 1⟩⟩
+  ⦄⟩
+⦄⟩
+
+; Point-in-prism test (integer pixel coords)
+⟨fn :name in_prism :params ⟦(px i32) (py i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨when :cond ⟨∨ ⟨< py PR_AY⟩ ⟨> py PR_BY⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name dy :type i32 :val ⟨- py PR_AY⟩⟩
+  ⟨let :name span :type i32 :val ⟨mul_div :a dy :b 70 :d 121⟩⟩
+  ⟨∧ ⟨≥ px ⟨- PR_AX span⟩⟩ ⟨≤ px ⟨+ PR_AX span⟩⟩⟩
+⦄⟩
+
+; PPM decimal integer push helper
+⟨fn :name push_u32 :params ⟦(out ByteVec) (n i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨≡ n 0⟩ :then ⦃
+    ⟨vec_push :vec out :val '0'⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+  ⟨let :name tmp :type ByteVec :val ⟨vec_new :cap 12⟩⟩
+  ⟨let :name v :type i32 :val n⟩
+  ⟨while :cond ⟨> v 0⟩ :body ⦃
+    ⟨vec_push :vec tmp :val ⟨+ '0' ⟨% v 10⟩⟩⟩
+    ⟨≔ :var v :val ⟨/ v 10⟩⟩
+  ⦄⟩
+  ⟨let :name i :type i32 :val ⟨- ⟨vec_len :vec tmp⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨vec_push :vec out :val ⟨vec_get :vec tmp :idx i⟩⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+⦄⟩
+
+; Tonemap fixed-point radiance (0..FP+) -> sRGB byte 0..255 with soft Reinhard + gamma~2
+⟨fn :name tonemap_byte :params ⟦(v i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≤ v 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name tm :type i32 :val ⟨mul_div :a v :b FP :d ⟨+ v 640⟩⟩⟩
+  ⟨let :name g :type i32 :val ⟨call :fn isqrt :args ⟦:n ⟨* tm FP⟩⟧⟩⟩
+  ⟨call :fn clamp_i :args ⟦:x ⟨mul_div :a g :b 255 :d FP⟩ :lo 0 :hi 255⟧⟩
+⦄⟩
+
+; --- Main Renderer ---
+⟨fn :name render_fraunhofer :params ⟦(w i32) (h i32)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n_pix :type i32 :val ⟨* w h⟩⟩
+  ⟨let :name fb :type List<i32> :val ⟨list_new :elem i32 :cap ⟨* n_pix 3⟩⟩⟩
+
+  ; 1. Clear dark optical-bench background with subtle slate gradient
+  ⟨let :name py :type i32 :val 0⟩
+  ⟨while :cond ⟨< py h⟩ :body ⦃
+    ⟨let :name base_b :type i32 :val ⟨+ 10 ⟨mul_div :a py :b 16 :d h⟩⟩⟩
+    ⟨let :name base_r :type i32 :val ⟨+ 6 ⟨mul_div :a py :b 8 :d h⟩⟩⟩
+    ⟨let :name base_g :type i32 :val ⟨+ 8 ⟨mul_div :a py :b 10 :d h⟩⟩⟩
+    ⟨let :name px :type i32 :val 0⟩
+    ⟨while :cond ⟨< px w⟩ :body ⦃
+      ⟨list_push :list fb :val base_r⟩
+      ⟨list_push :list fb :val base_g⟩
+      ⟨list_push :list fb :val base_b⟩
+      ⟨≔ :var px :val ⟨+ px 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var py :val ⟨+ py 1⟩⟩
+  ⦄⟩
+
+  ; Subtle divider line between optical bench (top) and spectrograph (bottom)
+  ⟨let :name dx :type i32 :val 24⟩
+  ⟨while :cond ⟨< dx ⟨- w 24⟩⟩ :body ⦃
+    ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x dx :y 230 :r 70 :g 85 :b 110 :alpha_fp 600⟧⟩
+    ⟨≔ :var dx :val ⟨+ dx 1⟩⟩
+  ⦄⟩
+
+  ; 2. Subtle tinted equilateral glass prism body
+  ⟨let :name y_p :type i32 :val PR_AY⟩
+  ⟨while :cond ⟨≤ y_p PR_BY⟩ :body ⦃
+    ⟨let :name x_p :type i32 :val PR_BX⟩
+    ⟨while :cond ⟨≤ x_p PR_CX⟩ :body ⦃
+      ⟨when :cond ⟨call :fn in_prism :args ⟦:px x_p :py y_p⟧⟩ :then ⦃
+        ⟨let :name grad :type i32 :val ⟨mul_div :a ⟨- PR_BY y_p⟩ :b 60 :d 121⟩⟩
+        ⟨call :fn blend_px :args ⟦
+          :fb fb :w w :h h :x x_p :y y_p
+          :r ⟨+ 36 grad⟩ :g ⟨+ 54 grad⟩ :b ⟨+ 90 grad⟩ :alpha_fp 460
+        ⟧⟩
+      ⦄⟩
+      ⟨≔ :var x_p :val ⟨+ x_p 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var y_p :val ⟨+ y_p 1⟩⟩
+  ⦄⟩
+
+  ; 3. White sunlight beam entering prism from narrow slit on the left
+  ; Slit aperture at x = 68, y = BEAM_Y + 21 (since incident beam rises at dy/dx = -178/1008)
+  ⟨let :name col :type Color :val ⟨new :type Color :fields ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name ray :type PrismRay :val ⟨new :type PrismRay :fields ⟦:ok 0 :x1 0 :y1 0 :x2 0 :y2 0 :dx 0 :dy 0 :sy 0⟧⟩⟩
+  ⟨let :name tmp :type Vec2 :val ⟨new :type Vec2 :fields ⟦:x 0 :y 0⟧⟩⟩
+
+  ⟨call :fn trace_prism_ray :args ⟦:wl_x10 5500 :res ray :tmp tmp⟧⟩
+  ⟨let :name entry_x :type i32 :val ⟨get :val ray :field x1⟩⟩
+  ⟨let :name entry_y :type i32 :val ⟨get :val ray :field y1⟩⟩
+  ⟨let :name slit_x :type i32 :val ⟨* 68 FP⟩⟩
+  ⟨let :name slit_y :type i32 :val ⟨+ entry_y ⟨mul_div :a ⟨- entry_x slit_x⟩ :b 448 :d 920⟩⟩⟩
+  ; Bright collimated sunlight beam (slight warm-white tint)
+  ⟨call :fn draw_aa_seg :args ⟦
+    :fb fb :w w :h h
+    :ax slit_x :ay slit_y :bx entry_x :by entry_y
+    :half_w_fp 3200 :r 480 :g 455 :b 410
+  ⟧⟩
+  ⟨call :fn draw_aa_seg :args ⟦
+    :fb fb :w w :h h
+    :ax slit_x :ay slit_y :bx entry_x :by entry_y
+    :half_w_fp 1500 :r 760 :g 740 :b 690
+  ⟧⟩
+
+  ; 4. Trace N_RAYS spectral wavelengths through prism via Snell's law!
+  ; Also record min/max screen Y so bottom spectrograph matches exact nonlinear dispersion.
+  ⟨let :name sy_min :type i32 :val 999999⟩
+  ⟨let :name sy_max :type i32 :val -999999⟩
+  ⟨let :name ri :type i32 :val 0⟩
+  ⟨while :cond ⟨< ri N_RAYS⟩ :body ⦃
+    ⟨let :name wl :type i32 :val ⟨+ WL_MIN ⟨mul_div :a ri :b ⟨- WL_MAX WL_MIN⟩ :d ⟨- N_RAYS 1⟩⟩⟩⟩
+    ⟨call :fn trace_prism_ray :args ⟦:wl_x10 wl :res ray :tmp tmp⟧⟩
+    ⟨when :cond ⟨≡ ⟨get :val ray :field ok⟩ 1⟩ :then ⦃
+      ⟨let :name lum :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 wl⟧⟩⟩
+      ⟨call :fn wl_to_rgb :args ⟦:wl_x10 wl :out col⟧⟩
+      ⟨let :name cr :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field r⟩ :b lum⟧⟩ :b 92 :d FP⟩⟩
+      ⟨let :name cg :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field g⟩ :b lum⟧⟩ :b 92 :d FP⟩⟩
+      ⟨let :name cb :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field b⟩ :b lum⟧⟩ :b 92 :d FP⟩⟩
+      ; Internal prism dispersion fan (softer)
+      ⟨call :fn draw_aa_seg :args ⟦
+        :fb fb :w w :h h
+        :ax ⟨get :val ray :field x1⟩ :ay ⟨get :val ray :field y1⟩
+        :bx ⟨get :val ray :field x2⟩ :by ⟨get :val ray :field y2⟩
+        :half_w_fp 2600
+        :r ⟨/ ⟨* cr 3⟩ 4⟩ :g ⟨/ ⟨* cg 3⟩ 4⟩ :b ⟨/ ⟨* cb 3⟩ 4⟩
+      ⟧⟩
+      ; Exiting dispersed rainbow beam to projection screen
+      ⟨let :name sy_fp :type i32 :val ⟨get :val ray :field sy⟩⟩
+      ⟨when :cond ⟨< sy_fp sy_min⟩ :then ⟨≔ :var sy_min :val sy_fp⟩⟩
+      ⟨when :cond ⟨> sy_fp sy_max⟩ :then ⟨≔ :var sy_max :val sy_fp⟩⟩
+      ⟨call :fn draw_aa_seg :args ⟦
+        :fb fb :w w :h h
+        :ax ⟨get :val ray :field x2⟩ :ay ⟨get :val ray :field y2⟩
+        :bx ⟨* SCREEN_X FP⟩ :by sy_fp
+        :half_w_fp 2100
+        :r cr :g cg :b cb
+      ⟧⟩
+      ; Bright projection spot on the white vertical screen (x = SCREEN_X .. SCREEN_X + 18)
+      ⟨let :name sy_px :type i32 :val ⟨/ sy_fp FP⟩⟩
+      ⟨let :name sx_i :type i32 :val SCREEN_X⟩
+      ⟨while :cond ⟨< sx_i ⟨+ SCREEN_X 20⟩⟩ :body ⦃
+        ⟨call :fn add_px :args ⟦:fb fb :w w :h h :x sx_i :y sy_px :r ⟨* cr 4⟩ :g ⟨* cg 4⟩ :b ⟨* cb 4⟩⟧⟩
+        ⟨call :fn add_px :args ⟦:fb fb :w w :h h :x sx_i :y ⟨+ sy_px 1⟩ :r ⟨* cr 2⟩ :g ⟨* cg 2⟩ :b ⟨* cb 2⟩⟧⟩
+        ⟨≔ :var sx_i :val ⟨+ sx_i 1⟩⟩
+      ⦄⟩
+    ⦄⟩
+    ⟨≔ :var ri :val ⟨+ ri 1⟩⟩
+  ⦄⟩
+
+  ; 5. Crisp glass prism edges (anti-aliased highlights)
+  ⟨call :fn draw_aa_seg :args ⟦:fb fb :w w :h h :ax ⟨* PR_AX FP⟩ :ay ⟨* PR_AY FP⟩ :bx ⟨* PR_BX FP⟩ :by ⟨* PR_BY FP⟩ :half_w_fp 1500 :r 190 :g 230 :b 290⟧⟩
+  ⟨call :fn draw_aa_seg :args ⟦:fb fb :w w :h h :ax ⟨* PR_AX FP⟩ :ay ⟨* PR_AY FP⟩ :bx ⟨* PR_CX FP⟩ :by ⟨* PR_CY FP⟩ :half_w_fp 1500 :r 190 :g 230 :b 290⟧⟩
+  ⟨call :fn draw_aa_seg :args ⟦:fb fb :w w :h h :ax ⟨* PR_BX FP⟩ :ay ⟨* PR_BY FP⟩ :bx ⟨* PR_CX FP⟩ :by ⟨* PR_CY FP⟩ :half_w_fp 1500 :r 130 :g 170 :b 220⟧⟩
+
+  ; 6. Dark metallic slit aperture plate on the left (x = 58..69)
+  ⟨let :name sy_gap :type i32 :val ⟨/ slit_y FP⟩⟩
+  ⟨let :name y_sl :type i32 :val 118⟩
+  ⟨while :cond ⟨≤ y_sl 218⟩ :body ⦃
+    ⟨when :cond ⟨> ⟨call :fn abs_i :args ⟦:x ⟨- y_sl sy_gap⟩⟧⟩ 4⟩ :then ⦃
+      ⟨let :name x_sl :type i32 :val 58⟩
+      ⟨while :cond ⟨≤ x_sl 68⟩ :body ⦃
+        ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x x_sl :y y_sl :r 90 :g 100 :b 120 :alpha_fp 920⟧⟩
+        ⟨≔ :var x_sl :val ⟨+ x_sl 1⟩⟩
+      ⦄⟩
+    ⦄⟩
+    ⟨≔ :var y_sl :val ⟨+ y_sl 1⟩⟩
+  ⦄⟩
+
+  ; 7. Crisp thin white screen border at x = SCREEN_X + 20
+  ⟨let :name y_sc :type i32 :val 58⟩
+  ⟨while :cond ⟨≤ y_sc 218⟩ :body ⦃
+    ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x ⟨+ SCREEN_X 20⟩ :y y_sc :r 260 :g 270 :b 290 :alpha_fp 800⟧⟩
+    ⟨≔ :var y_sc :val ⟨+ y_sc 1⟩⟩
+  ⦄⟩
+
+  ; 8. Bottom High-Resolution Spectrograph Bar (x = 40..600, y = 248..314)
+  ;    Plus solar intensity dip curve right below (y = 322..348)!
+  ⟨let :name bar_x0 :type i32 :val 40⟩
+  ⟨let :name bar_x1 :type i32 :val ⟨- w 40⟩⟩
+  ⟨let :name bar_w :type i32 :val ⟨- bar_x1 bar_x0⟩⟩
+  ⟨let :name bar_y0 :type i32 :val 248⟩
+  ⟨let :name bar_y1 :type i32 :val 310⟩
+
+  ⟨let :name prev_cy :type i32 :val -1⟩
+  ⟨let :name bx :type i32 :val bar_x0⟩
+  ⟨while :cond ⟨< bx bar_x1⟩ :body ⦃
+    ; Subtle prism-like nonlinear wavelength mapping (stretches violet side, compresses red!)
+    ; u in 0..FP, warped u' = u^(1.35ish) approximated cleanly via quadratic blend
+    ⟨let :name u :type i32 :val ⟨mul_div :a ⟨- bx bar_x0⟩ :b FP :d bar_w⟩⟩
+    ⟨let :name u2 :type i32 :val ⟨call :fn mul_s :args ⟦:a u :b u⟧⟩⟩
+    ⟨let :name uw :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a u :b 520⟧⟩ ⟨call :fn mul_s :args ⟦:a u2 :b 504⟧⟩⟩⟩
+    ⟨let :name wl :type i32 :val ⟨+ WL_MIN ⟨mul_div :a uw :b ⟨- WL_MAX WL_MIN⟩ :d FP⟩⟩⟩
+
+    ⟨let :name lum :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 wl⟧⟩⟩
+    ⟨call :fn wl_to_rgb :args ⟦:wl_x10 wl :out col⟧⟩
+
+    ; Direct crisp spectrum color (un-blurred so K, H, h, G, F, b, E, D, C, B razor sharp!)
+    ⟨let :name sr :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field r⟩ :b lum⟧⟩ :b 1500 :d FP⟩⟩
+    ⟨let :name sg :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field g⟩ :b lum⟧⟩ :b 1500 :d FP⟩⟩
+    ⟨let :name sb :type i32 :val ⟨mul_div :a ⟨call :fn mul_s :args ⟦:a ⟨get :val col :field b⟩ :b lum⟧⟩ :b 1500 :d FP⟩⟩
+
+    ⟨let :name by :type i32 :val bar_y0⟩
+    ⟨while :cond ⟨< by bar_y1⟩ :body ⦃
+      ; Subtle soft top/bottom vignette inside the spectrograph bar
+      ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x bx :y by :r sr :g sg :b sb :alpha_fp FP⟧⟩
+      ⟨≔ :var by :val ⟨+ by 1⟩⟩
+    ⦄⟩
+
+    ; Subtle crisp white frame ticks at top & bottom of spectrum bar
+    ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x bx :y ⟨- bar_y0 1⟩ :r 140 :g 155 :b 180 :alpha_fp 700⟧⟩
+    ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x bx :y bar_y1 :r 140 :g 155 :b 180 :alpha_fp 700⟧⟩
+
+    ; Solar spectral intensity dip curve (y = 320..346)
+    ⟨let :name cy :type i32 :val ⟨- 348 ⟨mul_div :a lum :b 28 :d FP⟩⟩⟩
+    ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x bx :y cy :r 1100 :g 1100 :b 1200 :alpha_fp 920⟧⟩
+    ⟨when :cond ⟨≥ prev_cy 0⟩ :then ⦃
+      ⟨let :name y0 :type i32 :val ⟨call :fn min_i :args ⟦:a prev_cy :b cy⟧⟩⟩
+      ⟨let :name y1 :type i32 :val ⟨call :fn max_i :args ⟦:a prev_cy :b cy⟧⟩⟩
+      ⟨let :name yi :type i32 :val y0⟩
+      ⟨while :cond ⟨≤ yi y1⟩ :body ⦃
+        ⟨call :fn blend_px :args ⟦:fb fb :w w :h h :x bx :y yi :r 900 :g 950 :b 1100 :alpha_fp 760⟧⟩
+        ⟨≔ :var yi :val ⟨+ yi 1⟩⟩
+      ⦄⟩
+    ⦄⟩
+    ⟨≔ :var prev_cy :val cy⟩
+    ⟨≔ :var bx :val ⟨+ bx 1⟩⟩
+  ⦄⟩
+
+  ; 9. Encode binary PPM P6
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap ⟨+ ⟨* n_pix 3⟩ 32⟩⟩⟩
+  ⟨vec_push :vec out :val 'P'⟩
+  ⟨vec_push :vec out :val '6'⟩
+  ⟨vec_push :vec out :val '\n'⟩
+  ⟨call :fn push_u32 :args ⟦:out out :n w⟧⟩
+  ⟨vec_push :vec out :val ' '⟩
+  ⟨call :fn push_u32 :args ⟦:out out :n h⟧⟩
+  ⟨vec_push :vec out :val '\n'⟩
+  ⟨vec_push :vec out :val '2'⟩
+  ⟨vec_push :vec out :val '5'⟩
+  ⟨vec_push :vec out :val '5'⟩
+  ⟨vec_push :vec out :val '\n'⟩
+
+  ⟨let :name pi :type i32 :val 0⟩
+  ⟨let :name total :type i32 :val ⟨* n_pix 3⟩⟩
+  ⟨while :cond ⟨< pi total⟩ :body ⦃
+    ⟨vec_push :vec out :val ⟨call :fn tonemap_byte :args ⟦:v ⟨list_get :list fb :idx pi⟩⟧⟩⟩
+    ⟨≔ :var pi :val ⟨+ pi 1⟩⟩
+  ⦄⟩
+
+  ⟨vec_to_bytes :vec out⟩
+⦄⟩
+
+; --- Tests ---
+⟨test :name test_ior_dispersion :body ⦃
+  ; Violet (390nm) must bend more strongly than green (550nm) and red (700nm)
+  ⟨let :name nv :type i32 :val ⟨call :fn prism_ior :args ⟦:wl_x10 3900⟧⟩⟩
+  ⟨let :name ng :type i32 :val ⟨call :fn prism_ior :args ⟦:wl_x10 5500⟧⟩⟩
+  ⟨let :name nr :type i32 :val ⟨call :fn prism_ior :args ⟦:wl_x10 7000⟧⟩⟩
+  ⟨∧ ⟨> nv ng⟩ ⟨> ng nr⟩ ⟨> nr FP⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_fraunhofer_dips :body ⦃
+  ; Sodium D line (589.0nm), Hydrogen-alpha C (656.3nm), and H-beta F (486.1nm)
+  ; must be much darker than nearby continuum wavelengths
+  ⟨let :name cont_y :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 5700⟧⟩⟩
+  ⟨let :name line_d :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 5890⟧⟩⟩
+  ⟨let :name cont_r :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 6400⟧⟩⟩
+  ⟨let :name line_c :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 6563⟧⟩⟩
+  ⟨let :name cont_b :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 4700⟧⟩⟩
+  ⟨let :name line_f :type i32 :val ⟨call :fn solar_intensity :args ⟦:wl_x10 4861⟧⟩⟩
+  ⟨∧ ⟨< line_d ⟨/ cont_y 6⟩⟩
+     ⟨< line_c ⟨/ cont_r 6⟩⟩
+     ⟨< line_f ⟨/ cont_b 6⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_prism_snell_fan :body ⦃
+  ⟨let :name ray :type PrismRay :val ⟨new :type PrismRay :fields ⟦:ok 0 :x1 0 :y1 0 :x2 0 :y2 0 :dx 0 :dy 0 :sy 0⟧⟩⟩
+  ⟨let :name tmp :type Vec2 :val ⟨new :type Vec2 :fields ⟦:x 0 :y 0⟧⟩⟩
+  ⟨call :fn trace_prism_ray :args ⟦:wl_x10 4000 :res ray :tmp tmp⟧⟩
+  ⟨let :name ok_v :type i32 :val ⟨get :val ray :field ok⟩⟩
+  ⟨let :name sy_v :type i32 :val ⟨get :val ray :field sy⟩⟩
+  ⟨call :fn trace_prism_ray :args ⟦:wl_x10 6800 :res ray :tmp tmp⟧⟩
+  ⟨let :name ok_r :type i32 :val ⟨get :val ray :field ok⟩⟩
+  ⟨let :name sy_r :type i32 :val ⟨get :val ray :field sy⟩⟩
+  ; Violet must deflect downward MORE (larger screen y) than red!
+  ⟨∧ ⟨≡ ok_v 1⟩ ⟨≡ ok_r 1⟩ ⟨> sy_v sy_r⟩⟩
+⦄ :expect true⟩

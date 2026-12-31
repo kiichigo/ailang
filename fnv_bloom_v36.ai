@@ -1,0 +1,309 @@
+; FNV-1a 32-bit hash, compact Bloom filter, and bounded-arena batch deduplication
+
+⟨const :name FNV_OFFSET_BASIS :type i32 :val 0x811c9dc5⟩
+⟨const :name FNV_PRIME :type i32 :val 0x01000193⟩
+⟨const :name FNV_SEED_B :type i32 :val 0x9e3779b9⟩
+⟨const :name BLOOM_BYTES :type i32 :val 256⟩
+⟨const :name BLOOM_BITS :type i32 :val 256⟩
+
+⟨struct :name BloomFilter :fields ⟦(bits Bytes) (n_bytes i32) (n_bits i32) (items i32)⟧⟩
+
+⟨fn :name fnv1a_32_seeded :params ⟦(data Bytes) (seed i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name h :type i32 :val seed⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf data⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name b :type i32 :val ⟨bytes_get :buf data :idx i⟩⟩
+    ⟨≔ :var h :val ⟨* ⟨^ h b⟩ FNV_PRIME⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  h
+⦄⟩
+
+⟨fn :name fnv1a_32 :params ⟦(data Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨call :fn fnv1a_32_seeded :args ⟦:data data :seed FNV_OFFSET_BASIS⟧⟩
+⦄⟩
+
+⟨fn :name mix_avalanche :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name v :type i32 :val x⟩
+  ⟨≔ :var v :val ⟨^ v ⟨>>u v 16⟩⟩⟩
+  ⟨≔ :var v :val ⟨* v 0x7feb352d⟩⟩
+  ⟨≔ :var v :val ⟨^ v ⟨>>u v 15⟩⟩⟩
+  ⟨≔ :var v :val ⟨* v 0x846ca68b⟩⟩
+  ⟨≔ :var v :val ⟨^ v ⟨>>u v 16⟩⟩⟩
+  v
+⦄⟩
+
+⟨fn :name probe_index :params ⟦(data Bytes) (probe_k i32) (bit_mask i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name h1 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data data⟧⟩⟩
+  ⟨let :name h2_raw :type i32 :val ⟨call :fn fnv1a_32_seeded :args ⟦:data data :seed FNV_SEED_B⟧⟩⟩
+  ⟨let :name h2 :type i32 :val ⟨| ⟨call :fn mix_avalanche :args ⟦:x h2_raw⟧⟩ 1⟩⟩
+  ⟨& ⟨+ h1 ⟨* probe_k h2⟩⟩ bit_mask⟩
+⦄⟩
+
+⟨fn :name bloom_new :params ⟦⟧ :ret BloomFilter :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨bytes_new :len BLOOM_BYTES⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i BLOOM_BYTES⟩ :body ⦃
+    ⟨bytes_set :buf buf :idx i :val 0⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨new :type BloomFilter :fields ⟦:bits buf :n_bytes BLOOM_BYTES :n_bits BLOOM_BITS :items 0⟧⟩
+⦄⟩
+
+⟨fn :name bloom_get_bit :params ⟦(bf BloomFilter) (bit_idx i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨> ⟨bytes_get :buf ⟨get :val bf :field bits⟩ :idx bit_idx⟩ 0⟩
+⦄⟩
+
+⟨fn :name bloom_set_bit :params ⟦(bf BloomFilter) (bit_idx i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨get :val bf :field bits⟩⟩
+  ⟨let :name cur :type i32 :val ⟨bytes_get :buf buf :idx bit_idx⟩⟩
+  ⟨when :cond ⟨< cur 255⟩ :then ⟨bytes_set :buf buf :idx bit_idx :val ⟨+ cur 1⟩⟩⟩
+⦄⟩
+
+⟨fn :name bloom_may_contain :params ⟦(bf BloomFilter) (key Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name mask :type i32 :val ⟨- ⟨get :val bf :field n_bits⟩ 1⟩⟩
+  ⟨let :name p0 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 0 :bit_mask mask⟧⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 1 :bit_mask mask⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 2 :bit_mask mask⟧⟩⟩
+  ⟨∧ ⟨call :fn bloom_get_bit :args ⟦:bf bf :bit_idx p0⟧⟩
+     ⟨call :fn bloom_get_bit :args ⟦:bf bf :bit_idx p1⟧⟩
+     ⟨call :fn bloom_get_bit :args ⟦:bf bf :bit_idx p2⟧⟩⟩
+⦄⟩
+
+⟨fn :name bloom_insert :params ⟦(bf BloomFilter) (key Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨let :name was_new :type bool :val ⟨¬ ⟨call :fn bloom_may_contain :args ⟦:bf bf :key key⟧⟩⟩⟩
+  ⟨let :name mask :type i32 :val ⟨- ⟨get :val bf :field n_bits⟩ 1⟩⟩
+  ⟨let :name p0 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 0 :bit_mask mask⟧⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 1 :bit_mask mask⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 2 :bit_mask mask⟧⟩⟩
+  ⟨call :fn bloom_set_bit :args ⟦:bf bf :bit_idx p0⟧⟩
+  ⟨call :fn bloom_set_bit :args ⟦:bf bf :bit_idx p1⟧⟩
+  ⟨call :fn bloom_set_bit :args ⟦:bf bf :bit_idx p2⟧⟩
+  ⟨when :cond was_new :then ⟨set :val bf :field items :to ⟨+ ⟨get :val bf :field items⟩ 1⟩⟩⟩
+  was_new
+⦄⟩
+
+⟨fn :name make_prefixed_key :params ⟦(prefix Bytes) (item Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name plen :type i32 :val ⟨bytes_len :buf prefix⟩⟩
+  ⟨let :name ilen :type i32 :val ⟨bytes_len :buf item⟩⟩
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap ⟨+ plen ilen⟩⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i plen⟩ :body ⦃
+    ⟨vec_push :vec v :val ⟨bytes_get :buf prefix :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i ilen⟩ :body ⦃
+    ⟨vec_push :vec v :val ⟨bytes_get :buf item :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨vec_to_bytes :vec v⟩
+⦄⟩
+
+⟨fn :name make_id_key :params ⟦(prefix Bytes) (id i32)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name plen :type i32 :val ⟨bytes_len :buf prefix⟩⟩
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap ⟨+ plen 4⟩⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i plen⟩ :body ⦃
+    ⟨vec_push :vec v :val ⟨bytes_get :buf prefix :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨vec_push :vec v :val ⟨& id 0xff⟩⟩
+  ⟨vec_push :vec v :val ⟨& ⟨>>u id 8⟩ 0xff⟩⟩
+  ⟨vec_push :vec v :val ⟨& ⟨>>u id 16⟩ 0xff⟩⟩
+  ⟨vec_push :vec v :val ⟨& ⟨>>u id 24⟩ 0xff⟩⟩
+  ⟨vec_to_bytes :vec v⟩
+⦄⟩
+
+⟨fn :name dedup_batch :params ⟦(bf BloomFilter) (candidates List<Bytes>) (max_new i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨when :cond ⟨≤ max_new 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list candidates⟩⟩
+  ⟨let :name idx :type i32 :val 0⟩
+  ⟨let :name inserted :type i32 :val 0⟩
+  ⟨while :cond ⟨< idx n⟩ :body ⦃
+    ⟨let :name item :type Bytes :val ⟨list_get :list candidates :idx idx⟩⟩
+    ⟨≔ :var idx :val ⟨+ idx 1⟩⟩
+    ⟨with_arena :body ⦃
+      ⟨let :name ilen :type i32 :val ⟨bytes_len :buf item⟩⟩
+      ⟨when :cond ⟨≡ ilen 0⟩ :then ⟨continue⟩⟩
+      ⟨when :cond ⟨∧ ⟨≡ ilen 1⟩ ⟨≡ ⟨bytes_get :buf item :idx 0⟩ '!'⟩⟩ :then ⟨return :val inserted⟩⟩
+      ⟨let :name key :type Bytes :val ⟨call :fn make_prefixed_key :args ⟦:prefix b"k:" :item item⟧⟩⟩
+      ⟨when :cond ⟨call :fn bloom_may_contain :args ⟦:bf bf :key key⟧⟩ :then ⟨continue⟩⟩
+      ⟨when :cond ⟨call :fn bloom_insert :args ⟦:bf bf :key key⟧⟩ :then ⦃
+        ⟨≔ :var inserted :val ⟨+ inserted 1⟩⟩
+      ⦄⟩
+      ⟨when :cond ⟨≥ inserted max_new⟩ :then ⟨break⟩⟩
+    ⦄⟩
+  ⦄⟩
+  inserted
+⦄⟩
+
+⟨fn :name dedup_generated_repeated :params ⟦(n_rounds i32) (n_unique i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨when :cond ⟨∨ ⟨≤ n_rounds 0⟩ ⟨≤ n_unique 0⟩⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name inserted :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n_rounds⟩ :body ⦃
+    ⟨let :name id :type i32 :val ⟨% i n_unique⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⟨with_arena :body ⦃
+      ⟨let :name key :type Bytes :val ⟨call :fn make_id_key :args ⟦:prefix b"gen:" :id id⟧⟩⟩
+      ⟨when :cond ⟨call :fn bloom_may_contain :args ⟦:bf bf :key key⟧⟩ :then ⟨continue⟩⟩
+      ⟨when :cond ⟨call :fn bloom_insert :args ⟦:bf bf :key key⟧⟩ :then ⦃
+        ⟨≔ :var inserted :val ⟨+ inserted 1⟩⟩
+      ⦄⟩
+    ⦄⟩
+  ⦄⟩
+  inserted
+⦄⟩
+
+⟨test :name test_fnv1a_empty :body ⦃
+  ⟨call :fn fnv1a_32 :args ⟦:data b""⟧⟩
+⦄ :expect 0x811c9dc5⟩
+
+⟨test :name test_hash_sensitivity_1byte :body ⦃
+  ⟨let :name h1 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"alpha"⟧⟩⟩
+  ⟨let :name h2 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"alphb"⟧⟩⟩
+  ⟨let :name h3 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"Alpha"⟧⟩⟩
+  ⟨∧ ⟨≠ h1 h2⟩ ⟨≠ h1 h3⟩ ⟨≠ h2 h3⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_hash_sensitivity_1bit :body ⦃
+  ⟨let :name h0 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"\x00"⟧⟩⟩
+  ⟨let :name h1 :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"\x01"⟧⟩⟩
+  ⟨let :name ha :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"a"⟧⟩⟩
+  ⟨let :name hc :type i32 :val ⟨call :fn fnv1a_32 :args ⟦:data b"c"⟧⟩⟩
+  ⟨∧ ⟨≠ h0 h1⟩ ⟨≠ ha hc⟩ ⟨≠ h0 ha⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_distinct_probes :body ⦃
+  ⟨let :name mask :type i32 :val ⟨- BLOOM_BITS 1⟩⟩
+  ⟨let :name p0 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"bloom-key" :probe_k 0 :bit_mask mask⟧⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"bloom-key" :probe_k 1 :bit_mask mask⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"bloom-key" :probe_k 2 :bit_mask mask⟧⟩⟩
+  ⟨∧ ⟨in_range :val p0 :lo 0 :hi mask⟩
+     ⟨in_range :val p1 :lo 0 :hi mask⟩
+     ⟨in_range :val p2 :lo 0 :hi mask⟩
+     ⟨≠ p0 p1⟩
+     ⟨≠ p1 p2⟩
+     ⟨≠ p0 p2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_bloom_insert_lookup :body ⦃
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name i1 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"apple"⟧⟩⟩
+  ⟨let :name i2 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"banana"⟧⟩⟩
+  ⟨let :name i3 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"cherry"⟧⟩⟩
+  ⟨let :name dup :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"apple"⟧⟩⟩
+  ⟨∧ i1 i2 i3 ⟨¬ dup⟩
+     ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"apple"⟧⟩
+     ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"banana"⟧⟩
+     ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"cherry"⟧⟩
+     ⟨≡ ⟨get :val bf :field items⟩ 3⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_bloom_non_members :body ⦃
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name _1 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"apple"⟧⟩⟩
+  ⟨let :name _2 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"banana"⟧⟩⟩
+  ⟨let :name _3 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"cherry"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"durian"⟧⟩⟩
+     ⟨¬ ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"elderberry"⟧⟩⟩
+     ⟨¬ ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"fig"⟧⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dedup_batch_control_flow :body ⦃
+  ⟨let :name xs :type List<Bytes> :val ⟨list_new :elem Bytes :cap 8⟩⟩
+  ⟨list_push :list xs :val b""⟩
+  ⟨list_push :list xs :val b"a"⟩
+  ⟨list_push :list xs :val b"b"⟩
+  ⟨list_push :list xs :val b"a"⟩
+  ⟨list_push :list xs :val b"c"⟩
+  ⟨list_push :list xs :val b"!"⟩
+  ⟨list_push :list xs :val b"d"⟩
+  ⟨let :name bf1 :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name c1 :type i32 :val ⟨call :fn dedup_batch :args ⟦:bf bf1 :candidates xs :max_new 10⟧⟩⟩
+  ⟨let :name bf2 :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name c2 :type i32 :val ⟨call :fn dedup_batch :args ⟦:bf bf2 :candidates xs :max_new 2⟧⟩⟩
+  ⟨∧ ⟨≡ c1 3⟩ ⟨≡ c2 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dedup_bounded_arena :body ⦃
+  ⟨call :fn dedup_generated_repeated :args ⟦:n_rounds 4000 :n_unique 16⟧⟩
+⦄ :expect 16⟩
+
+⟨fn :name bloom_remove :params ⟦(bf BloomFilter) (key Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨get :val bf :field bits⟩⟩
+  ⟨let :name mask :type i32 :val ⟨- ⟨get :val bf :field n_bits⟩ 1⟩⟩
+  ⟨let :name p0 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 0 :bit_mask mask⟧⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 1 :bit_mask mask⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn probe_index :args ⟦:data key :probe_k 2 :bit_mask mask⟧⟩⟩
+  ⟨let :name c0 :type i32 :val ⟨bytes_get :buf buf :idx p0⟩⟩
+  ⟨let :name c1 :type i32 :val ⟨bytes_get :buf buf :idx p1⟩⟩
+  ⟨let :name c2 :type i32 :val ⟨bytes_get :buf buf :idx p2⟩⟩
+  ⟨when :cond ⟨∨ ⟨≡ c0 0⟩ ⟨≡ c1 0⟩ ⟨≡ c2 0⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨bytes_set :buf buf :idx p0 :val ⟨- c0 1⟩⟩
+  ⟨bytes_set :buf buf :idx p1 :val ⟨- c1 1⟩⟩
+  ⟨bytes_set :buf buf :idx p2 :val ⟨- c2 1⟩⟩
+  ⟨when :cond ⟨∧ ⟨¬ ⟨call :fn bloom_may_contain :args ⟦:bf bf :key key⟧⟩⟩ ⟨> ⟨get :val bf :field items⟩ 0⟩⟩ :then
+    ⟨set :val bf :field items :to ⟨- ⟨get :val bf :field items⟩ 1⟩⟩⟩
+  true
+⦄⟩
+
+⟨fn :name bloom_active_slots :params ⟦(bf BloomFilter)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨get :val bf :field bits⟩⟩
+  ⟨let :name n :type i32 :val ⟨get :val bf :field n_bits⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name active :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨> ⟨bytes_get :buf buf :idx i⟩ 0⟩ :then ⟨≔ :var active :val ⟨+ active 1⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  active
+⦄⟩
+
+⟨test :name test_counting_insert_remove_lookup :body ⦃
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name ins :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"omega"⟧⟩⟩
+  ⟨let :name act1 :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨let :name pre :type bool :val ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"omega"⟧⟩⟩
+  ⟨let :name rem1 :type bool :val ⟨call :fn bloom_remove :args ⟦:bf bf :key b"omega"⟧⟩⟩
+  ⟨let :name act2 :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨let :name post :type bool :val ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"omega"⟧⟩⟩
+  ⟨let :name rem2 :type bool :val ⟨call :fn bloom_remove :args ⟦:bf bf :key b"omega"⟧⟩⟩
+  ⟨∧ ins pre ⟨≡ act1 3⟩ rem1 ⟨≡ act2 0⟩ ⟨¬ post⟩ ⟨¬ rem2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_counting_remove_absent_no_corrupt :body ⦃
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name _1 :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"apple"⟧⟩⟩
+  ⟨let :name act_before :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨let :name rem_absent :type bool :val ⟨call :fn bloom_remove :args ⟦:bf bf :key b"durian"⟧⟩⟩
+  ⟨let :name act_after :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨let :name still_there :type bool :val ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"apple"⟧⟩⟩
+  ⟨∧ ⟨≡ act_before 3⟩ ⟨¬ rem_absent⟩ ⟨≡ act_after 3⟩ still_there⟩
+⦄ :expect true⟩
+
+⟨test :name test_counting_saturation_and_active_slots :body ⦃
+  ⟨let :name bf :type BloomFilter :val ⟨call :fn bloom_new :args ⟦⟧⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 270⟩ :body ⦃
+    ⟨let :name _ins :type bool :val ⟨call :fn bloom_insert :args ⟦:bf bf :key b"sat-key"⟧⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name buf :type Bytes :val ⟨get :val bf :field bits⟩⟩
+  ⟨let :name mask :type i32 :val ⟨- BLOOM_BITS 1⟩⟩
+  ⟨let :name p0 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"sat-key" :probe_k 0 :bit_mask mask⟧⟩⟩
+  ⟨let :name p1 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"sat-key" :probe_k 1 :bit_mask mask⟧⟩⟩
+  ⟨let :name p2 :type i32 :val ⟨call :fn probe_index :args ⟦:data b"sat-key" :probe_k 2 :bit_mask mask⟧⟩⟩
+  ⟨let :name s0 :type i32 :val ⟨bytes_get :buf buf :idx p0⟩⟩
+  ⟨let :name s1 :type i32 :val ⟨bytes_get :buf buf :idx p1⟩⟩
+  ⟨let :name s2 :type i32 :val ⟨bytes_get :buf buf :idx p2⟩⟩
+  ⟨let :name act1 :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨let :name rem :type bool :val ⟨call :fn bloom_remove :args ⟦:bf bf :key b"sat-key"⟧⟩⟩
+  ⟨let :name r0 :type i32 :val ⟨bytes_get :buf buf :idx p0⟩⟩
+  ⟨let :name act2 :type i32 :val ⟨call :fn bloom_active_slots :args ⟦:bf bf⟧⟩⟩
+  ⟨∧ ⟨≡ s0 255⟩ ⟨≡ s1 255⟩ ⟨≡ s2 255⟩ ⟨≡ act1 3⟩ rem ⟨≡ r0 254⟩ ⟨≡ act2 3⟩
+     ⟨call :fn bloom_may_contain :args ⟦:bf bf :key b"sat-key"⟧⟩⟩
+⦄ :expect true⟩

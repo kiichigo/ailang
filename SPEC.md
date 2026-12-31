@@ -1,4 +1,4 @@
-# AI-Lang (Phase 35) Specification
+# AI-Lang (Phase 36) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -118,10 +118,10 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 
 ## Operators (Positional) & Structs / Safe Memory (Labeled)
 - **Positional operators (NO labels)**:
-  - Binary/variadic: `⟨+ a b⟩`, `⟨- a b⟩`, `⟨* a b⟩`, `⟨/ a b⟩`, `⟨% a b⟩`, `⟨& a b⟩`, `⟨| a b⟩`, `⟨<< a b⟩`, `⟨>>s a b⟩`, `⟨>>u a b⟩`, `⟨≡ a b⟩`, `⟨≠ a b⟩`, `⟨< a b⟩`, `⟨> a b⟩`, `⟨≤ a b⟩`, `⟨≥ a b⟩`, `⟨∧ a b ...⟩`, `⟨∨ a b ...⟩`
+  - Binary/variadic: `⟨+ a b⟩`, `⟨- a b⟩`, `⟨* a b⟩`, `⟨/ a b⟩`, `⟨% a b⟩`, `⟨& a b⟩`, `⟨| a b⟩`, `⟨^ a b⟩`, `⟨<< a b⟩`, `⟨>>s a b⟩`, `⟨>>u a b⟩`, `⟨≡ a b⟩`, `⟨≠ a b⟩`, `⟨< a b⟩`, `⟨> a b⟩`, `⟨≤ a b⟩`, `⟨≥ a b⟩`, `⟨∧ a b ...⟩`, `⟨∨ a b ...⟩`
   - Unary: `⟨¬ a⟩`
 - **Labeled operators**: `⟨in_range :val ch :lo '0' :hi '9'⟩`, `⟨mul_div :a a :b b :d d⟩` (`pure`; computes `(a * b) / d` using a signed `i64` widening intermediate and wraps back to `i32`, avoiding intermediate `i32` overflow; traps on `d ≡ 0` or `i64` overflow)
-- **Scoped arena reset**: `⟨with_arena :body ⦃ ... ⦄⟩` (saves bump-allocator pointer before `:body` and restores it on normal exit; `:body` must return `i32`, `bool`, `Unit`, or `⊥` so no heap references can escape as dangling pointers. Early `return`/`break` bypasses restoration.)
+- **Scoped arena reset**: `⟨with_arena :body ⦃ ... ⦄⟩` (saves bump-allocator pointer before `:body` and restores it on normal exit; `:body` must return `i32`, `bool`, `Unit`, or `⊥` so no heap references can escape as dangling pointers. Early `return`, `break`, and `continue` automatically restore the outermost exited arena mark; early-returning a heap reference type from inside `with_arena` fails statically with `E_ARENA_ESCAPE`.)
 - **Structs (labeled)**: `⟨new :type T :fields ⟦:f1 v1 :f2 v2⟧⟩`, `⟨get :val s :field f⟩`, `⟨set :val s :field f :to x⟩`
 - **`Bytes` (labeled)**: `⟨bytes_new :len n⟩`, `⟨bytes_len :buf b⟩`, `⟨bytes_get :buf b :idx i⟩`, `⟨bytes_set :buf b :idx i :val byte⟩`
 - **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`, `⟨vec_to_bytes :vec v⟩` (`alloc`; returns a fresh immutable `Bytes` copy of `v`'s contents without mutating `v`)
@@ -138,7 +138,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
 
-## Notes & Idioms (Phase 35)
+## Notes & Idioms (Phase 36)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.

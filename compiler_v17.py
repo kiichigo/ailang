@@ -322,6 +322,7 @@ BIN_OPS = {
     '%': (('i32', 'i32'), 'i32', 0x6f),
     '&': (('i32', 'i32'), 'i32', 0x71),
     '|': (('i32', 'i32'), 'i32', 0x72),
+    '^': (('i32', 'i32'), 'i32', 0x73),
     '<<': (('i32', 'i32'), 'i32', 0x74),
     '>>s': (('i32', 'i32'), 'i32', 0x75),
     '>>u': (('i32', 'i32'), 'i32', 0x76),
@@ -726,6 +727,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
     block_depth = 0
     loop_stack: List[int] = []  # stores depth of the enclosing while/loop's inner `loop`
     loop_has_break: List[bool] = []  # tracks whether current loop executes a break
+    arena_stack: List[Tuple[int, int]] = []  # (mark_local_idx, len(loop_stack) on entry)
 
     def unify_types(t1: str, t2: str) -> Optional[str]:
         if t1 == '⊥':
@@ -905,7 +907,11 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
         if op == 'with_arena':
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':body'])
             mark_tmp = alloc_local('i32')
-            bt, bc = emit(args[':body'], cur_env)
+            arena_stack.append((mark_tmp, len(loop_stack)))
+            try:
+                bt, bc = emit(args[':body'], cur_env)
+            finally:
+                arena_stack.pop()
             if bt not in ('i32', 'bool', 'Unit', '⊥'):
                 raise CompileError(
                     "E_TYPE_MISMATCH",
@@ -1163,7 +1169,13 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 raise CompileError("E_CONTROL_FLOW", "'break' used outside of 'while'/'loop'", node.line, node.col)
             loop_has_break[-1] = True
             rel_depth = (block_depth - loop_stack[-1]) + 1
-            return '⊥', b'\x0c' + encode_uleb128(rel_depth)
+            restore_prefix = b''
+            target_ld = len(loop_stack)
+            for amark, entry_ld in arena_stack:
+                if entry_ld >= target_ld:
+                    restore_prefix = b'\x20' + encode_uleb128(amark) + b'\x24\x00'
+                    break
+            return '⊥', restore_prefix + b'\x0c' + encode_uleb128(rel_depth)
 
         if op == 'continue':
             if len(node.items) != 1:
@@ -1171,17 +1183,24 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             if not loop_stack:
                 raise CompileError("E_CONTROL_FLOW", "'continue' used outside of 'while'/'loop'", node.line, node.col)
             rel_depth = block_depth - loop_stack[-1]
-            return '⊥', b'\x0c' + encode_uleb128(rel_depth)
+            restore_prefix = b''
+            target_ld = len(loop_stack)
+            for amark, entry_ld in arena_stack:
+                if entry_ld >= target_ld:
+                    restore_prefix = b'\x20' + encode_uleb128(amark) + b'\x24\x00'
+                    break
+            return '⊥', restore_prefix + b'\x0c' + encode_uleb128(rel_depth)
 
         if op == 'return':
             if sig.ret_type == 'Unit':
+                restore_prefix = (b'\x20' + encode_uleb128(arena_stack[0][0]) + b'\x24\x00') if arena_stack else b''
                 if len(node.items) == 1:
-                    return '⊥', b'\x0f'
+                    return '⊥', restore_prefix + b'\x0f'
                 args = extract_labeled_args(node.items[1:], node.line, node.col, [':val'])
                 vt, vc = emit(args[':val'], cur_env)
                 if vt != 'Unit':
                     raise CompileError("E_TYPE_MISMATCH", f"return in Unit function '{sig.name}'", args[':val'].line, args[':val'].col, expected='Unit', actual=vt)
-                return '⊥', vc + b'\x0f'
+                return '⊥', vc + restore_prefix + b'\x0f'
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':val'])
             vt, vc = emit(args[':val'], cur_env)
             if sig.ret_type == '__scalar__':
@@ -1193,6 +1212,17 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                     raise CompileError("E_TYPE_MISMATCH", f"return value type mismatch in '{sig.name}'", args[':val'].line, args[':val'].col, expected=inferred_scalar_ret[0], actual=vt)
             elif vt != sig.ret_type:
                 raise CompileError("E_TYPE_MISMATCH", f"return value type mismatch in '{sig.name}'", args[':val'].line, args[':val'].col, expected=sig.ret_type, actual=vt)
+            if arena_stack:
+                if vt not in ('i32', 'bool', 'Unit', '⊥'):
+                    raise CompileError(
+                        "E_ARENA_ESCAPE",
+                        f"Cannot early-return heap reference type '{vt}' from inside 'with_arena' (prevents dangling pointers)",
+                        args[':val'].line, args[':val'].col,
+                        expected='i32|bool|Unit', actual=vt
+                    )
+                res_tmp = alloc_local('i32')
+                restore_code = b'\x20' + encode_uleb128(arena_stack[0][0]) + b'\x24\x00'
+                return '⊥', vc + b'\x21' + encode_uleb128(res_tmp) + restore_code + b'\x20' + encode_uleb128(res_tmp) + b'\x0f'
             return '⊥', vc + b'\x0f'
 
         # --- Structs: new / get / set ---

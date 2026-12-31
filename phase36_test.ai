@@ -1,0 +1,70 @@
+; Phase 36 verification tests: bitwise XOR ^ and leak-free with_arena on early return/break/continue (spec: Phase 36)
+
+⟨fn :name xor_basic :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨^ a b⟩
+⦄⟩
+
+⟨fn :name xor_roundtrip :params ⟦(x i32) (k i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨^ ⟨^ x k⟩ k⟩
+⦄⟩
+
+⟨fn :name arena_early_return_once :params ⟦(n i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name buf :type Bytes :val ⟨bytes_new :len 120_000⟩⟩
+    ⟨bytes_set :buf buf :idx 0 :val ⟨% n 127⟩⟩
+    ⟨when :cond ⟨≥ n 0⟩ :then ⦃
+      ⟨return :val ⟨bytes_get :buf buf :idx 0⟩⟩
+    ⦄⟩
+    -1
+  ⦄⟩
+⦄⟩
+
+⟨fn :name arena_early_return_loop :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ; 100 calls * 120 KB = 12 MB total if leaked; stays <= 6 pages with auto-restore!
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 100⟩ :body ⦃
+    ⟨≔ :var acc :val ⟨+ acc ⟨call :fn arena_early_return_once :args ⟦:n i⟧⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨fn :name arena_continue_loop :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ; 100 iterations * 120 KB via early continue inside with_arena!
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 100⟩ :body ⦃
+    ⟨with_arena :body ⦃
+      ⟨let :name buf :type Bytes :val ⟨bytes_new :len 120_000⟩⟩
+      ⟨bytes_set :buf buf :idx 0 :val 7⟩
+      ⟨≔ :var acc :val ⟨+ acc ⟨bytes_get :buf buf :idx 0⟩⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨when :cond ⟨< i 100⟩ :then ⦃ ⟨continue⟩ ⦄⟩
+      unit
+    ⦄⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨fn :name arena_break_loop :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 50⟩ :body ⦃
+    ⟨with_arena :body ⦃
+      ⟨let :name buf :type Bytes :val ⟨bytes_new :len 120_000⟩⟩
+      ⟨bytes_set :buf buf :idx 0 :val 13⟩
+      ⟨≔ :var acc :val ⟨+ acc ⟨bytes_get :buf buf :idx 0⟩⟩⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⟨when :cond ⟨≡ i 10⟩ :then ⦃ ⟨break⟩ ⦄⟩
+      unit
+    ⦄⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨test :name test_xor_basic :body ⦃ ⟨call :fn xor_basic :args ⟦:a 0b1010 :b 0b1100⟧⟩ ⦄ :expect 6⟩
+⟨test :name test_xor_roundtrip :body ⦃ ⟨call :fn xor_roundtrip :args ⟦:x 1234567 :k 0x5a5a5a⟧⟩ ⦄ :expect 1234567⟩
+⟨test :name test_arena_early_return_100 :body ⦃ ⟨call :fn arena_early_return_loop :args ⟦⟧⟩ ⦄ :expect 4950⟩
+⟨test :name test_arena_continue_100 :body ⦃ ⟨call :fn arena_continue_loop :args ⟦⟧⟩ ⦄ :expect 700⟩
+⟨test :name test_arena_break_10 :body ⦃ ⟨call :fn arena_break_loop :args ⟦⟧⟩ ⦄ :expect 130⟩

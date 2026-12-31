@@ -1,0 +1,589 @@
+; Fixed-point Monte Carlo path tracer in AI-Lang (Phase 35)
+; Uses i32 fixed-point (FP = 1024) with mul_div (i64 intermediate), with_arena, vec_to_bytes, and auto memory.grow.
+; Exports render_scene(width, height, spp) -> Bytes (binary PPM P6).
+
+⟨const :name FP :type i32 :val 1024⟩
+⟨const :name HALF_FP :type i32 :val 512⟩
+⟨const :name HIT_EPS :type i32 :val 12⟩
+⟨const :name MAX_DIST :type i32 :val 28672⟩
+⟨const :name MAX_BOUNCES :type i32 :val 4⟩
+⟨const :name MAX_ISQRT :type i32 :val 46340⟩
+⟨const :name INF_T :type i32 :val 1000000⟩
+⟨const :name EXPOSURE :type i32 :val 1200⟩
+
+; Materials
+⟨const :name MAT_NONE :type i32 :val 0⟩
+⟨const :name MAT_GROUND :type i32 :val 1⟩
+⟨const :name MAT_MIRROR :type i32 :val 2⟩
+⟨const :name MAT_CORAL :type i32 :val 3⟩
+⟨const :name MAT_TEAL :type i32 :val 4⟩
+⟨const :name MAT_LIGHT :type i32 :val 5⟩
+
+; Scene geometry (FP = 1024 -> 1.0)
+; Mirror/chrome hero sphere (center-left)
+⟨const :name S1_X :type i32 :val -1075⟩
+⟨const :name S1_Y :type i32 :val 1024⟩
+⟨const :name S1_Z :type i32 :val -205⟩
+⟨const :name S1_R :type i32 :val 1024⟩
+
+; Matte coral-orange hero sphere (center-right)
+⟨const :name S2_X :type i32 :val 1178⟩
+⟨const :name S2_Y :type i32 :val 973⟩
+⟨const :name S2_Z :type i32 :val 256⟩
+⟨const :name S2_R :type i32 :val 973⟩
+
+; Matte teal/mint-blue foreground accent sphere
+⟨const :name S3_X :type i32 :val 82⟩
+⟨const :name S3_Y :type i32 :val 461⟩
+⟨const :name S3_Z :type i32 :val 1587⟩
+⟨const :name S3_R :type i32 :val 461⟩
+
+; Emissive sun / softbox sphere (high above-left-front)
+⟨const :name L_X :type i32 :val -3277⟩
+⟨const :name L_Y :type i32 :val 4915⟩
+⟨const :name L_Z :type i32 :val 2253⟩
+⟨const :name L_R :type i32 :val 1638⟩
+
+; --- Structs ---
+⟨struct :name Vec3 :fields ⟦(x i32) (y i32) (z i32)⟧⟩
+⟨struct :name Color :fields ⟦(r i32) (g i32) (b i32)⟧⟩
+⟨struct :name Hit :fields ⟦(t i32) (mat i32)⟧⟩
+⟨struct :name Rng :fields ⟦(s i32)⟧⟩
+
+; --- Pure Integer & Fixed-Point Math ---
+⟨fn :name abs_i :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< x 0⟩ :then ⟨- 0 x⟩ :else x⟩
+⦄⟩
+
+⟨fn :name min_i :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name max_i :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨> a b⟩ :then a :else b⟩
+⦄⟩
+
+⟨fn :name clamp_i :params ⟦(x i32) (lo i32) (hi i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨cond :cases ⟦
+    (⟨< x lo⟩ lo)
+    (⟨> x hi⟩ hi)
+  ⟧ :else x⟩
+⦄⟩
+
+⟨fn :name isqrt :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≤ n 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨when :cond ⟨≡ n 1⟩ :then ⟨return :val 1⟩⟩
+  ⟨let :name lo :type i32 :val 1⟩
+  ⟨let :name hi :type i32 :val ⟨call :fn min_i :args ⟦:a n :b MAX_ISQRT⟧⟩⟩
+  ⟨let :name ans :type i32 :val 1⟩
+  ⟨while :cond ⟨≤ lo hi⟩ :body ⦃
+    ⟨let :name mid :type i32 :val ⟨+ lo ⟨/ ⟨- hi lo⟩ 2⟩⟩⟩
+    ⟨let :name sq :type i32 :val ⟨* mid mid⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ sq n⟩ ⟨return :val mid⟩)
+      (⟨< sq n⟩ ⦃
+        ⟨≔ :var ans :val mid⟩
+        ⟨≔ :var lo :val ⟨+ mid 1⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨≔ :var hi :val ⟨- mid 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ans
+⦄⟩
+
+⟨fn :name mul_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨mul_div :a a :b b :d FP⟩
+⦄⟩
+
+⟨fn :name div_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨≡ b 0⟩
+    :then 0
+    :else ⟨mul_div :a a :b FP :d b⟩⟩
+⦄⟩
+
+⟨fn :name dot_s :params ⟦(ax i32) (ay i32) (az i32) (bx i32) (by i32) (bz i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨+ ⟨+ ⟨mul_div :a ax :b bx :d FP⟩ ⟨mul_div :a ay :b by :d FP⟩⟩ ⟨mul_div :a az :b bz :d FP⟩⟩
+⦄⟩
+
+⟨fn :name vec_len :params ⟦(x i32) (y i32) (z i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name ax :type i32 :val ⟨call :fn abs_i :args ⟦:x x⟧⟩⟩
+  ⟨let :name ay :type i32 :val ⟨call :fn abs_i :args ⟦:x y⟧⟩⟩
+  ⟨let :name az :type i32 :val ⟨call :fn abs_i :args ⟦:x z⟧⟩⟩
+  ⟨let :name m :type i32 :val ⟨call :fn max_i :args ⟦:a ax :b ⟨call :fn max_i :args ⟦:a ay :b az⟧⟩⟧⟩⟩
+  ⟨when :cond ⟨≡ m 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨if :cond ⟨> m 20000⟩
+    :then ⦃
+      ⟨let :name sc :type i32 :val ⟨+ ⟨/ m 20000⟩ 1⟩⟩
+      ⟨let :name sx :type i32 :val ⟨/ x sc⟩⟩
+      ⟨let :name sy :type i32 :val ⟨/ y sc⟩⟩
+      ⟨let :name sz :type i32 :val ⟨/ z sc⟩⟩
+      ⟨* ⟨call :fn isqrt :args ⟦:n ⟨+ ⟨+ ⟨* sx sx⟩ ⟨* sy sy⟩⟩ ⟨* sz sz⟩⟩⟧⟩ sc⟩
+    ⦄
+    :else ⟨call :fn isqrt :args ⟦:n ⟨+ ⟨+ ⟨* x x⟩ ⟨* y y⟩⟩ ⟨* z z⟩⟩⟧⟩⟩
+⦄⟩
+
+⟨fn :name set_vec :params ⟦(v Vec3) (x i32) (y i32) (z i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨set :val v :field x :to x⟩
+  ⟨set :val v :field y :to y⟩
+  ⟨set :val v :field z :to z⟩
+⦄⟩
+
+⟨fn :name set_col :params ⟦(c Color) (r i32) (g i32) (b i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨set :val c :field r :to r⟩
+  ⟨set :val c :field g :to g⟩
+  ⟨set :val c :field b :to b⟩
+⦄⟩
+
+⟨fn :name normalize_into :params ⟦(out Vec3) (x i32) (y i32) (z i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name len :type i32 :val ⟨call :fn vec_len :args ⟦:x x :y y :z z⟧⟩⟩
+  ⟨if :cond ⟨≡ len 0⟩
+    :then ⟨call :fn set_vec :args ⟦:v out :x 0 :y FP :z 0⟧⟩
+    :else ⟨call :fn set_vec :args ⟦
+      :v out
+      :x ⟨mul_div :a x :b FP :d len⟩
+      :y ⟨mul_div :a y :b FP :d len⟩
+      :z ⟨mul_div :a z :b FP :d len⟩
+    ⟧⟩⟩
+⦄⟩
+
+; --- PRNG (LCG, unsigned shift extraction) ---
+⟨fn :name rng_next_u32 :params ⟦(rng Rng)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name ns :type i32 :val ⟨+ ⟨* ⟨get :val rng :field s⟩ 1664525⟩ 1013904223⟩⟩
+  ⟨set :val rng :field s :to ns⟩
+  ⟨>>u ns 1⟩
+⦄⟩
+
+; Returns pseudo-random value in [0, FP - 1]
+⟨fn :name rng_fp :params ⟦(rng Rng)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name ns :type i32 :val ⟨+ ⟨* ⟨get :val rng :field s⟩ 1664525⟩ 1013904223⟩⟩
+  ⟨set :val rng :field s :to ns⟩
+  ⟨>>u ns 22⟩
+⦄⟩
+
+; Returns pseudo-random value in [-FP, FP - 1]
+⟨fn :name rng_signed_fp :params ⟦(rng Rng)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name ns :type i32 :val ⟨+ ⟨* ⟨get :val rng :field s⟩ 1664525⟩ 1013904223⟩⟩
+  ⟨set :val rng :field s :to ns⟩
+  ⟨- ⟨>>u ns 21⟩ FP⟩
+⦄⟩
+
+; Rejection-sampled unit vector into out (falls back to (0, FP, 0))
+⟨fn :name rng_unit_vec :params ⟦(rng Rng) (out Vec3)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name tries :type i32 :val 0⟩
+  ⟨while :cond ⟨< tries 6⟩ :body ⦃
+    ⟨let :name rx :type i32 :val ⟨call :fn rng_signed_fp :args ⟦:rng rng⟧⟩⟩
+    ⟨let :name ry :type i32 :val ⟨call :fn rng_signed_fp :args ⟦:rng rng⟧⟩⟩
+    ⟨let :name rz :type i32 :val ⟨call :fn rng_signed_fp :args ⟦:rng rng⟧⟩⟩
+    ⟨let :name d2 :type i32 :val ⟨+ ⟨+ ⟨* rx rx⟩ ⟨* ry ry⟩⟩ ⟨* rz rz⟩⟩⟩
+    ⟨when :cond ⟨∧ ⟨> d2 64⟩ ⟨≤ d2 1048576⟩⟩ :then ⦃
+      ⟨let :name len :type i32 :val ⟨call :fn isqrt :args ⟦:n d2⟧⟩⟩
+      ⟨call :fn set_vec :args ⟦
+        :v out
+        :x ⟨mul_div :a rx :b FP :d len⟩
+        :y ⟨mul_div :a ry :b FP :d len⟩
+        :z ⟨mul_div :a rz :b FP :d len⟩
+      ⟧⟩
+      ⟨return⟩
+    ⦄⟩
+    ⟨≔ :var tries :val ⟨+ tries 1⟩⟩
+  ⦄⟩
+  ⟨call :fn set_vec :args ⟦:v out :x 0 :y FP :z 0⟧⟩
+⦄⟩
+
+; --- Ray-Geometry Intersections (pure) ---
+⟨fn :name hit_sphere :params ⟦(ox i32) (oy i32) (oz i32) (dx i32) (dy i32) (dz i32) (cx i32) (cy i32) (cz i32) (r i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name ocx :type i32 :val ⟨- ox cx⟩⟩
+  ⟨let :name ocy :type i32 :val ⟨- oy cy⟩⟩
+  ⟨let :name ocz :type i32 :val ⟨- oz cz⟩⟩
+  ⟨let :name b :type i32 :val ⟨call :fn dot_s :args ⟦:ax ocx :ay ocy :az ocz :bx dx :by dy :bz dz⟧⟩⟩
+  ⟨let :name c :type i32 :val ⟨- ⟨call :fn dot_s :args ⟦:ax ocx :ay ocy :az ocz :bx ocx :by ocy :bz ocz⟧⟩ ⟨call :fn mul_s :args ⟦:a r :b r⟧⟩⟩⟩
+  ⟨let :name disc_fp :type i32 :val ⟨- ⟨call :fn mul_s :args ⟦:a b :b b⟧⟩ c⟩⟩
+  ⟨when :cond ⟨< disc_fp 0⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name sq :type i32 :val ⟨if :cond ⟨≤ disc_fp 2000000⟩
+    :then ⟨call :fn isqrt :args ⟦:n ⟨* disc_fp FP⟩⟧⟩
+    :else ⟨* ⟨call :fn isqrt :args ⟦:n disc_fp⟧⟩ 32⟩⟩⟩
+  ⟨let :name t0 :type i32 :val ⟨- ⟨- 0 b⟩ sq⟩⟩
+  ⟨when :cond ⟨> t0 HIT_EPS⟩ :then ⟨return :val t0⟩⟩
+  ⟨let :name t1 :type i32 :val ⟨+ ⟨- 0 b⟩ sq⟩⟩
+  ⟨when :cond ⟨> t1 HIT_EPS⟩ :then ⟨return :val t1⟩⟩
+  -1
+⦄⟩
+
+⟨fn :name intersect_scene :params ⟦(ox i32) (oy i32) (oz i32) (dx i32) (dy i32) (dz i32) (hit Hit)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name best_t :type i32 :val INF_T⟩
+  ⟨let :name best_mat :type i32 :val MAT_NONE⟩
+
+  ; Ground plane y = 0
+  ⟨when :cond ⟨< dy -1⟩ :then ⦃
+    ⟨let :name tp :type i32 :val ⟨call :fn div_s :args ⟦:a ⟨- 0 oy⟩ :b dy⟧⟩⟩
+    ⟨when :cond ⟨∧ ⟨> tp HIT_EPS⟩ ⟨< tp best_t⟩ ⟨< tp MAX_DIST⟩⟩ :then ⦃
+      ⟨≔ :var best_t :val tp⟩
+      ⟨≔ :var best_mat :val MAT_GROUND⟩
+    ⦄⟩
+  ⦄⟩
+
+  ; Mirror sphere S1
+  ⟨let :name t1 :type i32 :val ⟨call :fn hit_sphere :args ⟦:ox ox :oy oy :oz oz :dx dx :dy dy :dz dz :cx S1_X :cy S1_Y :cz S1_Z :r S1_R⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> t1 HIT_EPS⟩ ⟨< t1 best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val t1⟩
+    ⟨≔ :var best_mat :val MAT_MIRROR⟩
+  ⦄⟩
+
+  ; Coral-orange sphere S2
+  ⟨let :name t2 :type i32 :val ⟨call :fn hit_sphere :args ⟦:ox ox :oy oy :oz oz :dx dx :dy dy :dz dz :cx S2_X :cy S2_Y :cz S2_Z :r S2_R⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> t2 HIT_EPS⟩ ⟨< t2 best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val t2⟩
+    ⟨≔ :var best_mat :val MAT_CORAL⟩
+  ⦄⟩
+
+  ; Teal foreground sphere S3
+  ⟨let :name t3 :type i32 :val ⟨call :fn hit_sphere :args ⟦:ox ox :oy oy :oz oz :dx dx :dy dy :dz dz :cx S3_X :cy S3_Y :cz S3_Z :r S3_R⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> t3 HIT_EPS⟩ ⟨< t3 best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val t3⟩
+    ⟨≔ :var best_mat :val MAT_TEAL⟩
+  ⦄⟩
+
+  ; Emissive sun / softbox sphere
+  ⟨let :name tl :type i32 :val ⟨call :fn hit_sphere :args ⟦:ox ox :oy oy :oz oz :dx dx :dy dy :dz dz :cx L_X :cy L_Y :cz L_Z :r L_R⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> tl HIT_EPS⟩ ⟨< tl best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val tl⟩
+    ⟨≔ :var best_mat :val MAT_LIGHT⟩
+  ⦄⟩
+
+  ⟨set :val hit :field t :to best_t⟩
+  ⟨set :val hit :field mat :to best_mat⟩
+⦄⟩
+
+; --- Sky Dome Gradient ---
+⟨fn :name sky_color :params ⟦(dy i32) (out Color)⟧ :ret Unit :effects mem :body ⦃
+  ; Horizon warm cream-peach -> zenith clear studio sky blue
+  ⟨let :name t :type i32 :val ⟨call :fn clamp_i :args ⟦:x ⟨/ ⟨+ dy FP⟩ 2⟩ :lo 0 :hi FP⟧⟩⟩
+  ⟨let :name inv :type i32 :val ⟨- FP t⟩⟩
+  ⟨let :name r_lin :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a inv :b 1024⟧⟩ ⟨call :fn mul_s :args ⟦:a t :b 348⟧⟩⟩⟩
+  ⟨let :name g_lin :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a inv :b 922⟧⟩ ⟨call :fn mul_s :args ⟦:a t :b 614⟧⟩⟩⟩
+  ⟨let :name b_lin :type i32 :val ⟨+ ⟨call :fn mul_s :args ⟦:a inv :b 819⟧⟩ ⟨call :fn mul_s :args ⟦:a t :b 1004⟧⟩⟩⟩
+  ⟨call :fn set_col :args ⟦
+    :c out
+    :r ⟨call :fn mul_s :args ⟦:a r_lin :b 780⟧⟩
+    :g ⟨call :fn mul_s :args ⟦:a g_lin :b 780⟧⟩
+    :b ⟨call :fn mul_s :args ⟦:a b_lin :b 780⟧⟩
+  ⟧⟩
+⦄⟩
+
+; --- Path Tracer (iterative, zero recursion) ---
+⟨fn :name trace_path :params ⟦(rox i32) (roy i32) (roz i32) (rdx i32) (rdy i32) (rdz i32) (rng Rng) (rad Color) (hit Hit) (norm Vec3) (rnd Vec3) (sky Color)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name ox :type i32 :val rox⟩
+  ⟨let :name oy :type i32 :val roy⟩
+  ⟨let :name oz :type i32 :val roz⟩
+  ⟨let :name dx :type i32 :val rdx⟩
+  ⟨let :name dy :type i32 :val rdy⟩
+  ⟨let :name dz :type i32 :val rdz⟩
+  ⟨let :name tr :type i32 :val FP⟩
+  ⟨let :name tg :type i32 :val FP⟩
+  ⟨let :name tb :type i32 :val FP⟩
+  ⟨let :name rr :type i32 :val 0⟩
+  ⟨let :name rg :type i32 :val 0⟩
+  ⟨let :name rb :type i32 :val 0⟩
+  ⟨let :name b :type i32 :val 0⟩
+
+  ⟨while :cond ⟨≤ b MAX_BOUNCES⟩ :body ⦃
+    ⟨call :fn intersect_scene :args ⟦:ox ox :oy oy :oz oz :dx dx :dy dy :dz dz :hit hit⟧⟩
+    ⟨let :name mat :type i32 :val ⟨get :val hit :field mat⟩⟩
+
+    ; Miss -> sky dome
+    ⟨when :cond ⟨≡ mat MAT_NONE⟩ :then ⦃
+      ⟨call :fn sky_color :args ⟦:dy dy :out sky⟧⟩
+      ⟨≔ :var rr :val ⟨+ rr ⟨call :fn mul_s :args ⟦:a tr :b ⟨get :val sky :field r⟩⟧⟩⟩⟩
+      ⟨≔ :var rg :val ⟨+ rg ⟨call :fn mul_s :args ⟦:a tg :b ⟨get :val sky :field g⟩⟧⟩⟩⟩
+      ⟨≔ :var rb :val ⟨+ rb ⟨call :fn mul_s :args ⟦:a tb :b ⟨get :val sky :field b⟩⟧⟩⟩⟩
+      ⟨break⟩
+    ⦄⟩
+
+    ; Emissive sun / softbox sphere
+    ⟨when :cond ⟨≡ mat MAT_LIGHT⟩ :then ⦃
+      ⟨≔ :var rr :val ⟨+ rr ⟨call :fn mul_s :args ⟦:a tr :b 4608⟧⟩⟩⟩
+      ⟨≔ :var rg :val ⟨+ rg ⟨call :fn mul_s :args ⟦:a tg :b 4096⟧⟩⟩⟩
+      ⟨≔ :var rb :val ⟨+ rb ⟨call :fn mul_s :args ⟦:a tb :b 3277⟧⟩⟩⟩
+      ⟨break⟩
+    ⦄⟩
+
+    ; Hit position
+    ⟨let :name t :type i32 :val ⟨get :val hit :field t⟩⟩
+    ⟨let :name hx :type i32 :val ⟨+ ox ⟨call :fn mul_s :args ⟦:a dx :b t⟧⟩⟩⟩
+    ⟨let :name hy :type i32 :val ⟨+ oy ⟨call :fn mul_s :args ⟦:a dy :b t⟧⟩⟩⟩
+    ⟨let :name hz :type i32 :val ⟨+ oz ⟨call :fn mul_s :args ⟦:a dz :b t⟧⟩⟩⟩
+
+    ; Surface normal
+    ⟨cond :cases ⟦
+      (⟨≡ mat MAT_GROUND⟩ ⟨call :fn set_vec :args ⟦:v norm :x 0 :y FP :z 0⟧⟩)
+      (⟨≡ mat MAT_MIRROR⟩ ⟨call :fn normalize_into :args ⟦:out norm :x ⟨- hx S1_X⟩ :y ⟨- hy S1_Y⟩ :z ⟨- hz S1_Z⟩⟧⟩)
+      (⟨≡ mat MAT_CORAL⟩ ⟨call :fn normalize_into :args ⟦:out norm :x ⟨- hx S2_X⟩ :y ⟨- hy S2_Y⟩ :z ⟨- hz S2_Z⟩⟧⟩)
+    ⟧ :else ⟨call :fn normalize_into :args ⟦:out norm :x ⟨- hx S3_X⟩ :y ⟨- hy S3_Y⟩ :z ⟨- hz S3_Z⟩⟧⟩⟩
+
+    ⟨let :name nx :type i32 :val ⟨get :val norm :field x⟩⟩
+    ⟨let :name ny :type i32 :val ⟨get :val norm :field y⟩⟩
+    ⟨let :name nz :type i32 :val ⟨get :val norm :field z⟩⟩
+
+    ; Offset origin along normal to prevent self-intersection
+    ⟨≔ :var ox :val ⟨+ hx ⟨call :fn mul_s :args ⟦:a nx :b HIT_EPS⟧⟩⟩⟩
+    ⟨≔ :var oy :val ⟨+ hy ⟨call :fn mul_s :args ⟦:a ny :b HIT_EPS⟧⟩⟩⟩
+    ⟨≔ :var oz :val ⟨+ hz ⟨call :fn mul_s :args ⟦:a nz :b HIT_EPS⟧⟩⟩⟩
+
+    ⟨if :cond ⟨≡ mat MAT_MIRROR⟩
+      :then ⦃
+        ; Perfect chrome mirror reflection
+        ⟨let :name d_dot_n :type i32 :val ⟨call :fn dot_s :args ⟦:ax dx :ay dy :az dz :bx nx :by ny :bz nz⟧⟩⟩
+        ⟨let :name two_dn :type i32 :val ⟨* 2 d_dot_n⟩⟩
+        ⟨≔ :var dx :val ⟨- dx ⟨call :fn mul_s :args ⟦:a two_dn :b nx⟧⟩⟩⟩
+        ⟨≔ :var dy :val ⟨- dy ⟨call :fn mul_s :args ⟦:a two_dn :b ny⟧⟩⟩⟩
+        ⟨≔ :var dz :val ⟨- dz ⟨call :fn mul_s :args ⟦:a two_dn :b nz⟧⟩⟩⟩
+        ⟨≔ :var tr :val ⟨call :fn mul_s :args ⟦:a tr :b 963⟧⟩⟩
+        ⟨≔ :var tg :val ⟨call :fn mul_s :args ⟦:a tg :b 973⟧⟩⟩
+        ⟨≔ :var tb :val ⟨call :fn mul_s :args ⟦:a tb :b 1004⟧⟩⟩
+      ⦄
+      :else ⦃
+        ; Albedo lookup (matte diffuse)
+        ⟨cond :cases ⟦
+          (⟨≡ mat MAT_GROUND⟩ ⦃
+            ; Subtle matte cream-gray checkerboard (tile size = 1.25 = 1280)
+            ⟨let :name gx :type i32 :val ⟨/ ⟨+ hx 64000⟩ 1280⟩⟩
+            ⟨let :name gz :type i32 :val ⟨/ ⟨+ hz 64000⟩ 1280⟩⟩
+            ⟨if :cond ⟨≡ ⟨& ⟨+ gx gz⟩ 1⟩ 0⟩
+              :then ⦃
+                ⟨≔ :var tr :val ⟨call :fn mul_s :args ⟦:a tr :b 880⟧⟩⟩
+                ⟨≔ :var tg :val ⟨call :fn mul_s :args ⟦:a tg :b 840⟧⟩⟩
+                ⟨≔ :var tb :val ⟨call :fn mul_s :args ⟦:a tb :b 780⟧⟩⟩
+              ⦄
+              :else ⦃
+                ⟨≔ :var tr :val ⟨call :fn mul_s :args ⟦:a tr :b 655⟧⟩⟩
+                ⟨≔ :var tg :val ⟨call :fn mul_s :args ⟦:a tg :b 625⟧⟩⟩
+                ⟨≔ :var tb :val ⟨call :fn mul_s :args ⟦:a tb :b 585⟧⟩⟩
+              ⦄⟩
+          ⦄)
+          (⟨≡ mat MAT_CORAL⟩ ⦃
+            ⟨≔ :var tr :val ⟨call :fn mul_s :args ⟦:a tr :b 942⟧⟩⟩
+            ⟨≔ :var tg :val ⟨call :fn mul_s :args ⟦:a tg :b 368⟧⟩⟩
+            ⟨≔ :var tb :val ⟨call :fn mul_s :args ⟦:a tb :b 245⟧⟩⟩
+          ⦄)
+        ⟧ :else ⦃
+          ; Matte teal / mint-blue
+          ⟨≔ :var tr :val ⟨call :fn mul_s :args ⟦:a tr :b 205⟧⟩⟩
+          ⟨≔ :var tg :val ⟨call :fn mul_s :args ⟦:a tg :b 798⟧⟩⟩
+          ⟨≔ :var tb :val ⟨call :fn mul_s :args ⟦:a tb :b 737⟧⟩⟩
+        ⦄⟩
+
+        ; Cosine-weighted hemisphere bounce: normalize(normal + random_unit_vec)
+        ⟨call :fn rng_unit_vec :args ⟦:rng rng :out rnd⟧⟩
+        ⟨call :fn normalize_into :args ⟦
+          :out norm
+          :x ⟨+ nx ⟨get :val rnd :field x⟩⟩
+          :y ⟨+ ny ⟨get :val rnd :field y⟩⟩
+          :z ⟨+ nz ⟨get :val rnd :field z⟩⟩
+        ⟧⟩
+        ⟨≔ :var dx :val ⟨get :val norm :field x⟩⟩
+        ⟨≔ :var dy :val ⟨get :val norm :field y⟩⟩
+        ⟨≔ :var dz :val ⟨get :val norm :field z⟩⟩
+      ⦄⟩
+
+    ⟨≔ :var b :val ⟨+ b 1⟩⟩
+  ⦄⟩
+
+  ⟨call :fn set_col :args ⟦:c rad :r rr :g rg :b rb⟧⟩
+⦄⟩
+
+; --- Tone Mapping (Reinhard) + Gamma ~2.0 (isqrt) ---
+⟨fn :name tonemap_byte :params ⟦(val_fp i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≤ val_fp 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name ex :type i32 :val ⟨call :fn mul_s :args ⟦:a val_fp :b EXPOSURE⟧⟩⟩
+  ⟨let :name tm :type i32 :val ⟨mul_div :a ex :b FP :d ⟨+ ex FP⟩⟩⟩
+  ⟨let :name cl :type i32 :val ⟨call :fn clamp_i :args ⟦:x tm :lo 0 :hi FP⟧⟩⟩
+  ⟨let :name g :type i32 :val ⟨call :fn isqrt :args ⟦:n ⟨mul_div :a cl :b 65025 :d FP⟩⟧⟩⟩
+  ⟨call :fn clamp_i :args ⟦:x g :lo 0 :hi 255⟧⟩
+⦄⟩
+
+; --- PPM Header Decimal Formatter ---
+⟨fn :name vec_push_u32 :params ⟦(v ByteVec) (n i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨≤ n 0⟩ :then ⦃
+    ⟨vec_push :vec v :val '0'⟩
+    ⟨return⟩
+  ⦄⟩
+  ⟨let :name div :type i32 :val 1⟩
+  ⟨let :name lim :type i32 :val ⟨/ n 10⟩⟩
+  ⟨while :cond ⟨≤ div lim⟩ :body ⦃
+    ⟨≔ :var div :val ⟨* div 10⟩⟩
+  ⦄⟩
+  ⟨while :cond ⟨> div 0⟩ :body ⦃
+    ⟨let :name d :type i32 :val ⟨/ n div⟩⟩
+    ⟨vec_push :vec v :val ⟨+ '0' ⟨% d 10⟩⟩⟩
+    ⟨≔ :var div :val ⟨/ div 10⟩⟩
+  ⦄⟩
+⦄⟩
+
+; --- Exported Host API ---
+⟨fn :name render_scene :params ⟦(width i32) (height i32) (spp i32)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name w :type i32 :val ⟨call :fn max_i :args ⟦:a width :b 1⟧⟩⟩
+  ⟨let :name h :type i32 :val ⟨call :fn max_i :args ⟦:a height :b 1⟧⟩⟩
+  ⟨let :name samples :type i32 :val ⟨call :fn max_i :args ⟦:a spp :b 1⟧⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap ⟨+ 32 ⟨* ⟨* w h⟩ 3⟩⟩⟩⟩
+
+  ; PPM P6 header: "P6\n<width> <height>\n255\n"
+  ⟨vec_push :vec out :val 'P'⟩
+  ⟨vec_push :vec out :val '6'⟩
+  ⟨vec_push :vec out :val '\n'⟩
+  ⟨call :fn vec_push_u32 :args ⟦:v out :n w⟧⟩
+  ⟨vec_push :vec out :val ' '⟩
+  ⟨call :fn vec_push_u32 :args ⟦:v out :n h⟧⟩
+  ⟨vec_push :vec out :val '\n'⟩
+  ⟨vec_push :vec out :val '2'⟩
+  ⟨vec_push :vec out :val '5'⟩
+  ⟨vec_push :vec out :val '5'⟩
+  ⟨vec_push :vec out :val '\n'⟩
+
+  ; Reusable scratch structs (zero per-sample allocation)
+  ⟨let :name rng :type Rng :val ⟨new :type Rng :fields ⟦:s 133791⟧⟩⟩
+  ⟨let :name hit :type Hit :val ⟨new :type Hit :fields ⟦:t 0 :mat 0⟧⟩⟩
+  ⟨let :name rad :type Color :val ⟨new :type Color :fields ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name sky :type Color :val ⟨new :type Color :fields ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name norm :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 0 :y FP :z 0⟧⟩⟩
+  ⟨let :name rnd :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 0 :y FP :z 0⟧⟩⟩
+  ⟨let :name ray :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 0 :y 0 :z -1024⟧⟩⟩
+
+  ; Camera positioned at (0, 1.55, 5.1) looking slightly downward at (0, 0.90, 0)
+  ⟨let :name cam_x :type i32 :val 0⟩
+  ⟨let :name cam_y :type i32 :val 1587⟩
+  ⟨let :name cam_z :type i32 :val 5222⟩
+  ⟨let :name fwd :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 0 :y 0 :z -1024⟧⟩⟩
+  ⟨call :fn normalize_into :args ⟦:out fwd :x 0 :y ⟨- 922 cam_y⟩ :z ⟨- 0 cam_z⟩⟧⟩
+  ⟨let :name fx :type i32 :val ⟨get :val fwd :field x⟩⟩
+  ⟨let :name fy :type i32 :val ⟨get :val fwd :field y⟩⟩
+  ⟨let :name fz :type i32 :val ⟨get :val fwd :field z⟩⟩
+  ; right = normalize(fwd x (0, 1, 0)) = (-fz, 0, fx)
+  ⟨let :name right :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x FP :y 0 :z 0⟧⟩⟩
+  ⟨call :fn normalize_into :args ⟦:out right :x ⟨- 0 fz⟩ :y 0 :z fx⟧⟩
+  ⟨let :name rx_b :type i32 :val ⟨get :val right :field x⟩⟩
+  ⟨let :name ry_b :type i32 :val ⟨get :val right :field y⟩⟩
+  ⟨let :name rz_b :type i32 :val ⟨get :val right :field z⟩⟩
+  ; up = right x fwd
+  ⟨let :name ux_b :type i32 :val ⟨- ⟨call :fn mul_s :args ⟦:a ry_b :b fz⟧⟩ ⟨call :fn mul_s :args ⟦:a rz_b :b fy⟧⟩⟩⟩
+  ⟨let :name uy_b :type i32 :val ⟨- ⟨call :fn mul_s :args ⟦:a rz_b :b fx⟧⟩ ⟨call :fn mul_s :args ⟦:a rx_b :b fz⟧⟩⟩⟩
+  ⟨let :name uz_b :type i32 :val ⟨- ⟨call :fn mul_s :args ⟦:a rx_b :b fy⟧⟩ ⟨call :fn mul_s :args ⟦:a ry_b :b fx⟧⟩⟩⟩
+
+  ; Focal scale = 1.65 (nice studio lens framing)
+  ⟨let :name focal :type i32 :val 1690⟩
+  ⟨let :name half_w :type i32 :val ⟨mul_div :a w :b FP :d h⟩⟩
+  ⟨let :name two_hw :type i32 :val ⟨* half_w 2⟩⟩
+  ⟨let :name two_fp :type i32 :val ⟨* FP 2⟩⟩
+
+  ⟨let :name py :type i32 :val 0⟩
+  ⟨while :cond ⟨< py h⟩ :body ⦃
+    ⟨let :name px :type i32 :val 0⟩
+    ⟨while :cond ⟨< px w⟩ :body ⦃
+      ⟨let :name r_acc :type i32 :val 0⟩
+      ⟨let :name g_acc :type i32 :val 0⟩
+      ⟨let :name b_acc :type i32 :val 0⟩
+
+      ; Per-pixel deterministic seed mixing + scoped arena hygiene
+      ⟨set :val rng :field s :to ⟨+ ⟨+ ⟨* py 19349663⟩ ⟨* px 83492791⟩⟩ 133791⟩⟩
+
+      ⟨with_arena :body ⦃
+        ⟨let :name si :type i32 :val 0⟩
+        ⟨while :cond ⟨< si samples⟩ :body ⦃
+          ⟨let :name jx :type i32 :val ⟨call :fn rng_fp :args ⟦:rng rng⟧⟩⟩
+          ⟨let :name jy :type i32 :val ⟨call :fn rng_fp :args ⟦:rng rng⟧⟩⟩
+          ; u in [-aspect, +aspect], v in [-1, +1] (top row py=0 -> +v)
+          ⟨let :name u_num :type i32 :val ⟨+ ⟨* px FP⟩ jx⟩⟩
+          ⟨let :name v_num :type i32 :val ⟨+ ⟨* py FP⟩ jy⟩⟩
+          ⟨let :name sx :type i32 :val ⟨- ⟨mul_div :a u_num :b two_hw :d ⟨* w FP⟩⟩ half_w⟩⟩
+          ⟨let :name sy :type i32 :val ⟨- FP ⟨mul_div :a v_num :b two_fp :d ⟨* h FP⟩⟩⟩⟩
+
+          ⟨let :name rdx :type i32 :val ⟨+ ⟨+ ⟨call :fn mul_s :args ⟦:a fx :b focal⟧⟩ ⟨call :fn mul_s :args ⟦:a rx_b :b sx⟧⟩⟩ ⟨call :fn mul_s :args ⟦:a ux_b :b sy⟧⟩⟩⟩
+          ⟨let :name rdy :type i32 :val ⟨+ ⟨+ ⟨call :fn mul_s :args ⟦:a fy :b focal⟧⟩ ⟨call :fn mul_s :args ⟦:a ry_b :b sx⟧⟩⟩ ⟨call :fn mul_s :args ⟦:a uy_b :b sy⟧⟩⟩⟩
+          ⟨let :name rdz :type i32 :val ⟨+ ⟨+ ⟨call :fn mul_s :args ⟦:a fz :b focal⟧⟩ ⟨call :fn mul_s :args ⟦:a rz_b :b sx⟧⟩⟩ ⟨call :fn mul_s :args ⟦:a uz_b :b sy⟧⟩⟩⟩
+          ⟨call :fn normalize_into :args ⟦:out ray :x rdx :y rdy :z rdz⟧⟩
+
+          ⟨call :fn trace_path :args ⟦
+            :rox cam_x :roy cam_y :roz cam_z
+            :rdx ⟨get :val ray :field x⟩
+            :rdy ⟨get :val ray :field y⟩
+            :rdz ⟨get :val ray :field z⟩
+            :rng rng :rad rad :hit hit :norm norm :rnd rnd :sky sky
+          ⟧⟩
+
+          ⟨≔ :var r_acc :val ⟨+ r_acc ⟨get :val rad :field r⟩⟩⟩
+          ⟨≔ :var g_acc :val ⟨+ g_acc ⟨get :val rad :field g⟩⟩⟩
+          ⟨≔ :var b_acc :val ⟨+ b_acc ⟨get :val rad :field b⟩⟩⟩
+          ⟨≔ :var si :val ⟨+ si 1⟩⟩
+        ⦄⟩
+        unit
+      ⦄⟩
+
+      ⟨vec_push :vec out :val ⟨call :fn tonemap_byte :args ⟦:val_fp ⟨/ r_acc samples⟩⟧⟩⟩
+      ⟨vec_push :vec out :val ⟨call :fn tonemap_byte :args ⟦:val_fp ⟨/ g_acc samples⟩⟧⟩⟩
+      ⟨vec_push :vec out :val ⟨call :fn tonemap_byte :args ⟦:val_fp ⟨/ b_acc samples⟩⟧⟩⟩
+      ⟨≔ :var px :val ⟨+ px 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var py :val ⟨+ py 1⟩⟩
+  ⦄⟩
+
+  ⟨vec_to_bytes :vec out⟩
+⦄⟩
+
+; --- Tests ---
+⟨test :name test_isqrt_values :body ⦃
+  ⟨∧ ⟨≡ ⟨call :fn isqrt :args ⟦:n 0⟧⟩ 0⟩
+     ⟨≡ ⟨call :fn isqrt :args ⟦:n 1⟧⟩ 1⟩
+     ⟨≡ ⟨call :fn isqrt :args ⟦:n 1048576⟧⟩ 1024⟩
+     ⟨≡ ⟨call :fn isqrt :args ⟦:n 65025⟧⟩ 255⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_rng_fp_range :body ⦃
+  ⟨let :name r :type Rng :val ⟨new :type Rng :fields ⟦:s 42⟧⟩⟩
+  ⟨let :name ok :type bool :val true⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 64⟩ :body ⦃
+    ⟨let :name v :type i32 :val ⟨call :fn rng_fp :args ⟦:rng r⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨< v 0⟩ ⟨≥ v FP⟩⟩ :then ⟨≔ :var ok :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ok
+⦄ :expect true⟩
+
+⟨test :name test_hit_mirror_sphere :body ⦃
+  ; Ray directly toward mirror sphere center S1 from z=5.0
+  ⟨let :name t :type i32 :val ⟨call :fn hit_sphere :args ⟦:ox S1_X :oy S1_Y :oz 5120 :dx 0 :dy 0 :dz -1024 :cx S1_X :cy S1_Y :cz S1_Z :r S1_R⟧⟩⟩
+  ; Expected t ~ (5120 - (-205)) - 1024 = 4301
+  ⟨∧ ⟨> t 4280⟩ ⟨< t 4320⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_render_ppm_header_and_contrast :body ⦃
+  ⟨let :name img :type Bytes :val ⟨call :fn render_scene :args ⟦:width 16 :height 12 :spp 4⟧⟩⟩
+  ; Header "P6\n16 12\n255\n" = 13 bytes + 16*12*3 (576 bytes) = 589 bytes
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf img⟩⟩
+  ⟨when :cond ⟨≠ n 589⟩ :then ⟨return :val false⟩⟩
+  ⟨when :cond ⟨∨ ⟨≠ ⟨bytes_get :buf img :idx 0⟩ 'P'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 1⟩ '6'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 2⟩ '\n'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 3⟩ '1'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 4⟩ '6'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 5⟩ ' '⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 6⟩ '1'⟩
+                 ⟨≠ ⟨bytes_get :buf img :idx 7⟩ '2'⟩⟩
+    :then ⟨return :val false⟩⟩
+  ; Check non-black brightness & distinct color channels across the image
+  ⟨let :name sum_l :type i32 :val 0⟩
+  ⟨let :name warm_px :type i32 :val 0⟩
+  ⟨let :name cool_px :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 13⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name cr :type i32 :val ⟨bytes_get :buf img :idx i⟩⟩
+    ⟨let :name cg :type i32 :val ⟨bytes_get :buf img :idx ⟨+ i 1⟩⟩⟩
+    ⟨let :name cb :type i32 :val ⟨bytes_get :buf img :idx ⟨+ i 2⟩⟩⟩
+    ⟨≔ :var sum_l :val ⟨+ sum_l ⟨+ ⟨+ cr cg⟩ cb⟩⟩⟩
+    ⟨when :cond ⟨> ⟨- cr cb⟩ 15⟩ :then ⟨≔ :var warm_px :val ⟨+ warm_px 1⟩⟩⟩
+    ⟨when :cond ⟨> ⟨- cb cr⟩ 15⟩ :then ⟨≔ :var cool_px :val ⟨+ cool_px 1⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 3⟩⟩
+  ⦄⟩
+  ; Average RGB channel should be reasonably bright (> 50), with both warm and cool pixels
+  ⟨∧ ⟨> ⟨/ sum_l 576⟩ 50⟩ ⟨> warm_px 5⟩ ⟨> cool_px 5⟩⟩
+⦄ :expect true⟩
