@@ -453,6 +453,7 @@
     (⟨call :fn try_consume :args ⟦:st st :tok b"+"⟧⟩ WASM_OP_I32_ADD)
     (⟨call :fn try_consume :args ⟦:st st :tok b"-"⟧⟩ WASM_OP_I32_SUB)
     (⟨call :fn try_consume :args ⟦:st st :tok b"*"⟧⟩ WASM_OP_I32_MUL)
+    (⟨call :fn try_consume :args ⟦:st st :tok b"/"⟧⟩ WASM_OP_I32_DIV_S)
     (⟨call :fn try_consume :args ⟦:st st :tok b"%"⟧⟩ WASM_OP_I32_REM_S)
     (⟨call :fn try_consume :args ⟦:st st :tok b"&"⟧⟩ WASM_OP_I32_AND)
     (⟨call :fn try_consume :args ⟦:st st :tok b"|"⟧⟩ WASM_OP_I32_OR)
@@ -1027,6 +1028,35 @@
     ⟨return :val false⟩
   ⦄⟩
 
+  ; ⟨if :cond expr :then stmt_or_block :else stmt_or_block⟩ (void statement position)
+  ⟨when :cond ⟨call :fn try_consume_kw :args ⟦:st st :kw b"if"⟧⟩ :then ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn expect_tok :args ⟦:st st :tok b":cond"⟧⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨call :fn compile_expr :args ⟦:st st⟧⟩
+    ⟨when :cond ⟨call :fn has_err :args ⟦:st st⟧⟩ :then ⟨return :val false⟩⟩
+    ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_IF⟧⟩
+    ⟨call :fn emit_op :args ⟦:st st :op WASM_TYPE_VOID⟧⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_tok :args ⟦:st st :tok b":then"⟧⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨if :cond ⟨call :fn peek_is :args ⟦:st st :tok b"⦃"⟧⟩
+        :then ⟨call :fn compile_block :args ⟦:st st :need_value false⟧⟩
+        :else ⦃
+          ⟨let :name _it :type bool :val ⟨call :fn compile_stmt :args ⟦:st st⟧⟩⟩
+          unit
+        ⦄⟩
+    ⟨when :cond ⟨call :fn has_err :args ⟦:st st⟧⟩ :then ⟨return :val false⟩⟩
+    ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_ELSE⟧⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_tok :args ⟦:st st :tok b":else"⟧⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨if :cond ⟨call :fn peek_is :args ⟦:st st :tok b"⦃"⟧⟩
+        :then ⟨call :fn compile_block :args ⟦:st st :need_value false⟧⟩
+        :else ⦃
+          ⟨let :name _ie :type bool :val ⟨call :fn compile_stmt :args ⟦:st st⟧⟩⟩
+          unit
+        ⦄⟩
+    ⟨when :cond ⟨call :fn has_err :args ⟦:st st⟧⟩ :then ⟨return :val false⟩⟩
+    ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_END⟧⟩
+    ⟨call :fn expect_tok :args ⟦:st st :tok b"⟩"⟧⟩
+    ⟨return :val false⟩
+  ⦄⟩
+
   ; ⟨return :val expr⟩
   ⟨when :cond ⟨call :fn try_consume_kw :args ⟦:st st :kw b"return"⟧⟩ :then ⦃
     ⟨when :cond ⟨¬ ⟨call :fn expect_tok :args ⟦:st st :tok b":val"⟧⟩⟩ :then ⟨return :val false⟩⟩
@@ -1053,7 +1083,7 @@
       ⟨call :fn set_err :args ⟦:st st :code ERR_SYNTAX⟧⟩
       ⟨return⟩
     ⦄⟩
-    ⟨if :cond ⟨call :fn is_stmt_start :args ⟦:st st⟧⟩
+    ⟨if :cond ⟨∨ ⟨call :fn is_stmt_start :args ⟦:st st⟧⟩ ⟨∧ ⟨¬ need_value⟩ ⟨call :fn peek_form_kw :args ⟦:st st :kw b"if"⟧⟩⟩⟩
         :then ⦃
           ⟨let :name is_ret :type bool :val ⟨call :fn compile_stmt :args ⟦:st st⟧⟩⟩
           ⟨when :cond ⟨call :fn has_err :args ⟦:st st⟧⟩ :then ⟨return⟩⟩
@@ -2668,4 +2698,15 @@
     ⟨¬ ⟨get :val r2 :field ok⟩⟩
     ⟨≡ ⟨get :val r2 :field err_code⟩ ERR_BREAK_OUTSIDE_LOOP⟩
   ⟩
+⦄ :expect true⟩
+
+⟨fn :name compile_div_stmt_if_sample :params ⟦⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val b"⟨fn :name collatz_steps :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃ ⟨let :name c :type i32 :val 0⟩ ⟨while :cond ⟨> n 1⟩ :body ⦃ ⟨if :cond ⟨≡ ⟨% n 2⟩ 0⟩ :then ⟨≔ :var n :val ⟨/ n 2⟩⟩ :else ⟨≔ :var n :val ⟨+ ⟨* 3 n⟩ 1⟩⟩⟩ ⟨≔ :var c :val ⟨+ c 1⟩⟩ ⦄⟩ c ⦄⟩"⟩
+  ⟨let :name r :type CompileResult :val ⟨call :fn compile_ailang :args ⟦:src src⟧⟩⟩
+  ⟨get :val r :field wasm⟩
+⦄⟩
+
+⟨test :name test_div_and_stmt_if_v30 :body ⦃
+  ⟨let :name w :type ByteVec :val ⟨call :fn compile_div_stmt_if_sample :args ⟦⟧⟩⟩
+  ⟨∧ ⟨> ⟨vec_len :vec w⟩ 0⟩ ⟨call :fn vec_starts_with_at :args ⟦:v w :offset 0 :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
 ⦄ :expect true⟩

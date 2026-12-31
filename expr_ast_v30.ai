@@ -1,0 +1,345 @@
+; expr_ast_v30.ai
+; Infix arithmetic expression parser -> explicit AST -> constant-folding pass -> evaluator
+
+⟨import :path b"std_bytes.ai"⟩
+⟨import :path b"std_num.ai"⟩
+
+; AST node kinds
+⟨const :name NODE_LIT :type i32 :val 0⟩
+⟨const :name NODE_NEG :type i32 :val 1⟩
+⟨const :name NODE_ADD :type i32 :val 2⟩
+⟨const :name NODE_SUB :type i32 :val 3⟩
+⟨const :name NODE_MUL :type i32 :val 4⟩
+⟨const :name NODE_DIV :type i32 :val 5⟩
+
+; Error codes
+⟨const :name ERR_NONE :type i32 :val 0⟩
+⟨const :name ERR_DIV_ZERO :type i32 :val 1⟩
+⟨const :name ERR_EMPTY :type i32 :val 2⟩
+⟨const :name ERR_UNEXPECTED_EOF :type i32 :val 3⟩
+⟨const :name ERR_UNEXPECTED_CHAR :type i32 :val 4⟩
+⟨const :name ERR_MISSING_RPAREN :type i32 :val 5⟩
+⟨const :name ERR_TRAILING_INPUT :type i32 :val 6⟩
+⟨const :name ERR_INVALID_NODE :type i32 :val 7⟩
+
+; Explicit AST node stored in an arena list; left/right are node indices (-1 = none)
+⟨struct :name ExprNode :fields ⟦(kind i32) (val i32) (left i32) (right i32)⟧⟩
+⟨struct :name Ast :fields ⟦(nodes List<ExprNode>) (root i32)⟧⟩
+
+; Result structs
+⟨struct :name AstParseRes :fields ⟦(ok bool) (node i32) (next i32) (err_code i32)⟧⟩
+⟨struct :name FoldRes :fields ⟦(node i32) (simplified i32)⟧⟩
+⟨struct :name EvalRes :fields ⟦(ok bool) (val i32) (err_code i32)⟧⟩
+
+⟨fn :name ast_new :params ⟦⟧ :ret Ast :effects mem :body ⦃
+  ⟨new :type Ast :fields ⟦:nodes ⟨list_new :elem ExprNode :cap 16⟩ :root -1⟧⟩
+⦄⟩
+
+⟨fn :name ast_add_node :params ⟦(ast Ast) (kind i32) (val i32) (left i32) (right i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name nodes :type List<ExprNode> :val ⟨get :val ast :field nodes⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list nodes⟩⟩
+  ⟨list_push :list nodes :val ⟨new :type ExprNode :fields ⟦:kind kind :val val :left left :right right⟧⟩⟩
+  idx
+⦄⟩
+
+⟨fn :name ast_node :params ⟦(ast Ast) (idx i32)⟧ :ret ExprNode :effects pure :body ⦃
+  ⟨list_get :list ⟨get :val ast :field nodes⟩ :idx idx⟩
+⦄⟩
+
+⟨fn :name ast_count_ops :params ⟦(ast Ast) (idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨< idx 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name n :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx idx⟧⟩⟩
+  ⟨let :name k :type i32 :val ⟨get :val n :field kind⟩⟩
+  ⟨cond :cases ⟦
+    (⟨≡ k NODE_LIT⟩ 0)
+    (⟨≡ k NODE_NEG⟩ ⟨+ 1 ⟨call :fn ast_count_ops :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩⟩)
+  ⟧ :else
+    ⟨+ 1 ⟨+
+      ⟨call :fn ast_count_ops :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩
+      ⟨call :fn ast_count_ops :args ⟦:ast ast :idx ⟨get :val n :field right⟩⟧⟩
+    ⟩⟩
+  ⟩
+⦄⟩
+
+⟨fn :name parse_err :params ⟦(pos i32) (code i32)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨new :type AstParseRes :fields ⟦:ok false :node -1 :next pos :err_code code⟧⟩
+⦄⟩
+
+; primary := '(' expr ')' | u32
+⟨fn :name parse_primary :params ⟦(src Bytes) (offset i32) (ast Ast)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset offset⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨≥ p n⟩ :then ⟨return :val ⟨call :fn parse_err :args ⟦:pos p :code ERR_UNEXPECTED_EOF⟧⟩⟩⟩
+  ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx p⟩⟩
+  ⟨when :cond ⟨≡ ch '('⟩ :then ⦃
+    ⟨let :name inner :type AstParseRes :val ⟨call :fn parse_expr :args ⟦:src src :offset ⟨+ p 1⟩ :ast ast⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val inner :field ok⟩⟩ :then ⟨return :val inner⟩⟩
+    ⟨let :name after :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val inner :field next⟩⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨≥ after n⟩ ⟨≠ ⟨bytes_get :buf src :idx after⟩ ')'⟩⟩
+          :then ⟨return :val ⟨call :fn parse_err :args ⟦:pos after :code ERR_MISSING_RPAREN⟧⟩⟩⟩
+    ⟨return :val ⟨new :type AstParseRes :fields ⟦:ok true :node ⟨get :val inner :field node⟩ :next ⟨+ after 1⟩ :err_code ERR_NONE⟧⟩⟩
+  ⦄⟩
+  ⟨let :name nr :type ParseRes :val ⟨call :fn parse_u32_res :args ⟦:src src :offset p⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val nr :field ok⟩⟩
+        :then ⟨return :val ⟨call :fn parse_err :args ⟦:pos p :code ERR_UNEXPECTED_CHAR⟧⟩⟩⟩
+  ⟨let :name idx :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind NODE_LIT :val ⟨get :val nr :field val⟩ :left -1 :right -1⟧⟩⟩
+  ⟨new :type AstParseRes :fields ⟦:ok true :node idx :next ⟨get :val nr :field next⟩ :err_code ERR_NONE⟧⟩
+⦄⟩
+
+; unary := '-' unary | primary
+⟨fn :name parse_unary :params ⟦(src Bytes) (offset i32) (ast Ast)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset offset⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∧ ⟨< p n⟩ ⟨≡ ⟨bytes_get :buf src :idx p⟩ '-'⟩⟩ :then ⦃
+    ⟨let :name sub :type AstParseRes :val ⟨call :fn parse_unary :args ⟦:src src :offset ⟨+ p 1⟩ :ast ast⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val sub :field ok⟩⟩ :then ⟨return :val sub⟩⟩
+    ⟨let :name idx :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind NODE_NEG :val 0 :left ⟨get :val sub :field node⟩ :right -1⟧⟩⟩
+    ⟨return :val ⟨new :type AstParseRes :fields ⟦:ok true :node idx :next ⟨get :val sub :field next⟩ :err_code ERR_NONE⟧⟩⟩
+  ⦄⟩
+  ⟨call :fn parse_primary :args ⟦:src src :offset p :ast ast⟧⟩
+⦄⟩
+
+; term := unary (('*' | '/') unary)*
+⟨fn :name parse_term :params ⟦(src Bytes) (offset i32) (ast Ast)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨let :name left :type AstParseRes :val ⟨call :fn parse_unary :args ⟦:src src :offset offset :ast ast⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val left :field ok⟩⟩ :then ⟨return :val left⟩⟩
+  ⟨let :name cur_node :type i32 :val ⟨get :val left :field node⟩⟩
+  ⟨let :name pos :type i32 :val ⟨get :val left :field next⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨while :cond true :body ⦃
+    ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset pos⟧⟩⟩
+    ⟨when :cond ⟨≥ p n⟩ :then ⟨break⟩⟩
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx p⟩⟩
+    ⟨let :name op :type i32 :val ⟨match :val ch :cases ⟦('*' NODE_MUL) ('/' NODE_DIV)⟧ :else -1⟩⟩
+    ⟨when :cond ⟨< op 0⟩ :then ⟨break⟩⟩
+    ⟨let :name right :type AstParseRes :val ⟨call :fn parse_unary :args ⟦:src src :offset ⟨+ p 1⟩ :ast ast⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val right :field ok⟩⟩ :then ⟨return :val right⟩⟩
+    ⟨≔ :var cur_node :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind op :val 0 :left cur_node :right ⟨get :val right :field node⟩⟧⟩⟩
+    ⟨≔ :var pos :val ⟨get :val right :field next⟩⟩
+  ⦄⟩
+  ⟨new :type AstParseRes :fields ⟦:ok true :node cur_node :next pos :err_code ERR_NONE⟧⟩
+⦄⟩
+
+; expr := term (('+' | '-') term)*
+⟨fn :name parse_expr :params ⟦(src Bytes) (offset i32) (ast Ast)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨let :name left :type AstParseRes :val ⟨call :fn parse_term :args ⟦:src src :offset offset :ast ast⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val left :field ok⟩⟩ :then ⟨return :val left⟩⟩
+  ⟨let :name cur_node :type i32 :val ⟨get :val left :field node⟩⟩
+  ⟨let :name pos :type i32 :val ⟨get :val left :field next⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨while :cond true :body ⦃
+    ⟨let :name p :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset pos⟧⟩⟩
+    ⟨when :cond ⟨≥ p n⟩ :then ⟨break⟩⟩
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx p⟩⟩
+    ⟨let :name op :type i32 :val ⟨match :val ch :cases ⟦('+' NODE_ADD) ('-' NODE_SUB)⟧ :else -1⟩⟩
+    ⟨when :cond ⟨< op 0⟩ :then ⟨break⟩⟩
+    ⟨let :name right :type AstParseRes :val ⟨call :fn parse_term :args ⟦:src src :offset ⟨+ p 1⟩ :ast ast⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val right :field ok⟩⟩ :then ⟨return :val right⟩⟩
+    ⟨≔ :var cur_node :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind op :val 0 :left cur_node :right ⟨get :val right :field node⟩⟧⟩⟩
+    ⟨≔ :var pos :val ⟨get :val right :field next⟩⟩
+  ⦄⟩
+  ⟨new :type AstParseRes :fields ⟦:ok true :node cur_node :next pos :err_code ERR_NONE⟧⟩
+⦄⟩
+
+; Entry point for parsing an entire expression (rejects empty input and trailing garbage)
+⟨fn :name parse_expr_full :params ⟦(src Bytes) (ast Ast)⟧ :ret AstParseRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name start :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset 0⟧⟩⟩
+  ⟨when :cond ⟨≥ start n⟩ :then ⟨return :val ⟨call :fn parse_err :args ⟦:pos start :code ERR_EMPTY⟧⟩⟩⟩
+  ⟨let :name res :type AstParseRes :val ⟨call :fn parse_expr :args ⟦:src src :offset start :ast ast⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val res⟩⟩
+  ⟨let :name end :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val res :field next⟩⟧⟩⟩
+  ⟨when :cond ⟨< end n⟩ :then ⟨return :val ⟨call :fn parse_err :args ⟦:pos end :code ERR_TRAILING_INPUT⟧⟩⟩⟩
+  ⟨set :val ast :field root :to ⟨get :val res :field node⟩⟩
+  ⟨new :type AstParseRes :fields ⟦:ok true :node ⟨get :val res :field node⟩ :next end :err_code ERR_NONE⟧⟩
+⦄⟩
+
+; Pass 1: Constant-folding / optimization pass.
+; Preserves division-by-zero subtrees so eval_ast cleanly reports ERR_DIV_ZERO.
+⟨fn :name fold_ast :params ⟦(ast Ast) (idx i32)⟧ :ret FoldRes :effects mem :body ⦃
+  ⟨let :name n :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx idx⟧⟩⟩
+  ⟨let :name k :type i32 :val ⟨get :val n :field kind⟩⟩
+  ⟨when :cond ⟨≡ k NODE_LIT⟩
+        :then ⟨return :val ⟨new :type FoldRes :fields ⟦:node idx :simplified 0⟧⟩⟩⟩
+  ⟨when :cond ⟨≡ k NODE_NEG⟩ :then ⦃
+    ⟨let :name fr :type FoldRes :val ⟨call :fn fold_ast :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩⟩
+    ⟨let :name ln :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx ⟨get :val fr :field node⟩⟧⟩⟩
+    ⟨when :cond ⟨≡ ⟨get :val ln :field kind⟩ NODE_LIT⟩ :then ⦃
+      ⟨let :name folded :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind NODE_LIT :val ⟨- 0 ⟨get :val ln :field val⟩⟩ :left -1 :right -1⟧⟩⟩
+      ⟨return :val ⟨new :type FoldRes :fields ⟦:node folded :simplified ⟨+ ⟨get :val fr :field simplified⟩ 1⟩⟧⟩⟩
+    ⦄⟩
+    ⟨let :name rebuilt :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind NODE_NEG :val 0 :left ⟨get :val fr :field node⟩ :right -1⟧⟩⟩
+    ⟨return :val ⟨new :type FoldRes :fields ⟦:node rebuilt :simplified ⟨get :val fr :field simplified⟩⟧⟩⟩
+  ⦄⟩
+  ⟨let :name fl :type FoldRes :val ⟨call :fn fold_ast :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩⟩
+  ⟨let :name fr :type FoldRes :val ⟨call :fn fold_ast :args ⟦:ast ast :idx ⟨get :val n :field right⟩⟧⟩⟩
+  ⟨let :name ln :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx ⟨get :val fl :field node⟩⟧⟩⟩
+  ⟨let :name rn :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx ⟨get :val fr :field node⟩⟧⟩⟩
+  ⟨let :name total :type i32 :val ⟨+ ⟨get :val fl :field simplified⟩ ⟨get :val fr :field simplified⟩⟩⟩
+  ⟨when :cond ⟨∧ ⟨≡ ⟨get :val ln :field kind⟩ NODE_LIT⟩ ⟨≡ ⟨get :val rn :field kind⟩ NODE_LIT⟩⟩ :then ⦃
+    ⟨let :name lv :type i32 :val ⟨get :val ln :field val⟩⟩
+    ⟨let :name rv :type i32 :val ⟨get :val rn :field val⟩⟩
+    ⟨when :cond ⟨∧ ⟨≡ k NODE_DIV⟩ ⟨≡ rv 0⟩⟩ :then ⦃
+      ⟨let :name keep_div :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind k :val 0 :left ⟨get :val fl :field node⟩ :right ⟨get :val fr :field node⟩⟧⟩⟩
+      ⟨return :val ⟨new :type FoldRes :fields ⟦:node keep_div :simplified total⟧⟩⟩
+    ⦄⟩
+    ⟨let :name res_val :type i32 :val ⟨match :val k :cases ⟦
+      (NODE_ADD ⟨+ lv rv⟩)
+      (NODE_SUB ⟨- lv rv⟩)
+      (NODE_MUL ⟨* lv rv⟩)
+      (NODE_DIV ⟨/ lv rv⟩)
+    ⟧ :else 0⟩⟩
+    ⟨let :name folded :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind NODE_LIT :val res_val :left -1 :right -1⟧⟩⟩
+    ⟨return :val ⟨new :type FoldRes :fields ⟦:node folded :simplified ⟨+ total 1⟩⟧⟩⟩
+  ⦄⟩
+  ⟨let :name rebuilt :type i32 :val ⟨call :fn ast_add_node :args ⟦:ast ast :kind k :val 0 :left ⟨get :val fl :field node⟩ :right ⟨get :val fr :field node⟩⟧⟩⟩
+  ⟨new :type FoldRes :fields ⟦:node rebuilt :simplified total⟧⟩
+⦄⟩
+
+; Pass 2: Recursive evaluation pass returning structured EvalRes
+⟨fn :name eval_ast :params ⟦(ast Ast) (idx i32)⟧ :ret EvalRes :effects mem :body ⦃
+  ⟨when :cond ⟨< idx 0⟩
+        :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0 :err_code ERR_INVALID_NODE⟧⟩⟩⟩
+  ⟨let :name n :type ExprNode :val ⟨call :fn ast_node :args ⟦:ast ast :idx idx⟧⟩⟩
+  ⟨let :name k :type i32 :val ⟨get :val n :field kind⟩⟩
+  ⟨when :cond ⟨≡ k NODE_LIT⟩
+        :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok true :val ⟨get :val n :field val⟩ :err_code ERR_NONE⟧⟩⟩⟩
+  ⟨when :cond ⟨≡ k NODE_NEG⟩ :then ⦃
+    ⟨let :name sr :type EvalRes :val ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val sr :field ok⟩⟩ :then ⟨return :val sr⟩⟩
+    ⟨return :val ⟨new :type EvalRes :fields ⟦:ok true :val ⟨- 0 ⟨get :val sr :field val⟩⟩ :err_code ERR_NONE⟧⟩⟩
+  ⦄⟩
+  ⟨let :name lr :type EvalRes :val ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val n :field left⟩⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val lr :field ok⟩⟩ :then ⟨return :val lr⟩⟩
+  ⟨let :name rr :type EvalRes :val ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val n :field right⟩⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val rr :field ok⟩⟩ :then ⟨return :val rr⟩⟩
+  ⟨let :name lv :type i32 :val ⟨get :val lr :field val⟩⟩
+  ⟨let :name rv :type i32 :val ⟨get :val rr :field val⟩⟩
+  ⟨match :val k :cases ⟦
+    (NODE_ADD ⟨new :type EvalRes :fields ⟦:ok true :val ⟨+ lv rv⟩ :err_code ERR_NONE⟧⟩)
+    (NODE_SUB ⟨new :type EvalRes :fields ⟦:ok true :val ⟨- lv rv⟩ :err_code ERR_NONE⟧⟩)
+    (NODE_MUL ⟨new :type EvalRes :fields ⟦:ok true :val ⟨* lv rv⟩ :err_code ERR_NONE⟧⟩)
+    (NODE_DIV ⟨if :cond ⟨≡ rv 0⟩
+                  :then ⟨new :type EvalRes :fields ⟦:ok false :val 0 :err_code ERR_DIV_ZERO⟧⟩
+                  :else ⟨new :type EvalRes :fields ⟦:ok true :val ⟨/ lv rv⟩ :err_code ERR_NONE⟧⟩⟩)
+  ⟧ :else ⟨new :type EvalRes :fields ⟦:ok false :val 0 :err_code ERR_INVALID_NODE⟧⟩⟩
+⦄⟩
+
+; Convenience helper: parse and evaluate directly
+⟨fn :name eval_expr :params ⟦(src Bytes)⟧ :ret EvalRes :effects mem :body ⦃
+  ⟨let :name ast :type Ast :val ⟨call :fn ast_new :args ⟦⟧⟩⟩
+  ⟨let :name pr :type AstParseRes :val ⟨call :fn parse_expr_full :args ⟦:src src :ast ast⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val pr :field ok⟩⟩
+        :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0 :err_code ⟨get :val pr :field err_code⟩⟧⟩⟩⟩
+  ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val pr :field node⟩⟧⟩
+⦄⟩
+
+; Convenience helper: parse, constant-fold, and evaluate
+⟨fn :name eval_expr_folded :params ⟦(src Bytes)⟧ :ret EvalRes :effects mem :body ⦃
+  ⟨let :name ast :type Ast :val ⟨call :fn ast_new :args ⟦⟧⟩⟩
+  ⟨let :name pr :type AstParseRes :val ⟨call :fn parse_expr_full :args ⟦:src src :ast ast⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val pr :field ok⟩⟩
+        :then ⟨return :val ⟨new :type EvalRes :fields ⟦:ok false :val 0 :err_code ⟨get :val pr :field err_code⟩⟧⟩⟩⟩
+  ⟨let :name fr :type FoldRes :val ⟨call :fn fold_ast :args ⟦:ast ast :idx ⟨get :val pr :field node⟩⟧⟩⟩
+  ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val fr :field node⟩⟧⟩
+⦄⟩
+
+; ---------------- Tests ----------------
+
+⟨test :name test_precedence_mul_over_add :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"2 + 3 * 4"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 14⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_precedence_parens :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"(2 + 3) * 4"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 20⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_left_assoc_sub :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"10 - 3 - 2"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 5⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_left_assoc_div :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"20 / 4 / 2"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_nested_parens_unary_minus :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"-(1 + 2) * -3"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 9⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_deep_parens_double_neg :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"((( --(4 + 1) ))) * 2"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 10⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_whitespace_handling :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b" \t\n 12 \r\n + \t ( 3 * 5 ) \n "⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field val⟩ 27⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_div_by_zero :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"10 / (2 - 2)"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_DIV_ZERO⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_div_by_zero_folded :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr_folded :args ⟦:src b"10 / (2 - 2)"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_DIV_ZERO⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_trailing_op :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"1 +"⟧⟩⟩
+  ⟨¬ ⟨get :val r :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_unmatched_lparen :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"(1 + 2"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_MISSING_RPAREN⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_trailing_garbage :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"1 2"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_TRAILING_INPUT⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_empty :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b""⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_EMPTY⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_ws_only :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"   \t\n  "⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_EMPTY⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_unmatched_rparen :body ⦃
+  ⟨let :name r :type EvalRes :val ⟨call :fn eval_expr :args ⟦:src b"1 + 2)"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_TRAILING_INPUT⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_constant_fold_reduces_ops :body ⦃
+  ⟨let :name ast :type Ast :val ⟨call :fn ast_new :args ⟦⟧⟩⟩
+  ⟨let :name pr :type AstParseRes :val ⟨call :fn parse_expr_full :args ⟦:src b"-(1 + 2) * -3 + 10 / 2" :ast ast⟧⟩⟩
+  ⟨if :cond ⟨¬ ⟨get :val pr :field ok⟩⟩
+      :then false
+      :else ⦃
+        ⟨let :name ops_before :type i32 :val ⟨call :fn ast_count_ops :args ⟦:ast ast :idx ⟨get :val pr :field node⟩⟧⟩⟩
+        ⟨let :name raw_eval :type EvalRes :val ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val pr :field node⟩⟧⟩⟩
+        ⟨let :name fr :type FoldRes :val ⟨call :fn fold_ast :args ⟦:ast ast :idx ⟨get :val pr :field node⟩⟧⟩⟩
+        ⟨let :name ops_after :type i32 :val ⟨call :fn ast_count_ops :args ⟦:ast ast :idx ⟨get :val fr :field node⟩⟧⟩⟩
+        ⟨let :name folded_eval :type EvalRes :val ⟨call :fn eval_ast :args ⟦:ast ast :idx ⟨get :val fr :field node⟩⟧⟩⟩
+        ⟨∧
+          ⟨≡ ops_before 6⟩
+          ⟨≡ ops_after 0⟩
+          ⟨≡ ⟨get :val fr :field simplified⟩ 6⟩
+          ⟨get :val raw_eval :field ok⟩
+          ⟨get :val folded_eval :field ok⟩
+          ⟨≡ ⟨get :val raw_eval :field val⟩ 14⟩
+          ⟨≡ ⟨get :val folded_eval :field val⟩ 14⟩
+        ⟩
+      ⦄⟩
+⦄ :expect true⟩

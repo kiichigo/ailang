@@ -1,4 +1,4 @@
-# AI-Lang (Phase 29) Specification
+# AI-Lang (Phase 30) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -13,7 +13,7 @@ A safe, zero-ambiguity programming language designed for AI generation, compilin
   - `i32`: decimal (`42`, `-1`, `1_000_000`), 32-bit hex (`0x00000000`–`0xffffffff`, `0x12_ab`), 32-bit binary (`0b0010_1010`, `0B1111_0000`); malformed digit separators (`1__0`, `10_`, `-1__0`, `0b_1`) fail with `E_SYNTAX`. Arithmetic (`+`, `-`, `*`) uses two's-complement 32-bit wraparound (matching WebAssembly `i32`).
   - `char` (`i32`): ASCII char (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\\'`, `'\''`, `'\"'`, `'\0'`)
   - `bool`: `true`, `false`
-  - `Bytes`: UTF-8 byte-string literal `b"..."` (supports UTF-8 chars like `b"⟨a⟩"`, `\xNN` hex escapes like `b"\x00asm\x01"`, and `\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\0`)
+  - `Bytes`: single-line UTF-8 byte-string literal `b"..."` (use `\n` for newlines; supports UTF-8 chars like `b"⟨a⟩"`, `\xNN` hex escapes like `b"\x00asm\x01"`, and `\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\0`)
   - `Unit`: `unit`
 
 ## Types & Effects
@@ -130,6 +130,6 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py slice <file.ai> <symbol>` (resolves imported callees and structs with `"from"` tags)
 - `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
 - `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (for `import` forms, pass the `:path` string e.g. `std_bytes.ai` as `<symbol>`)
-- `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; commits only after whole-file type-check and tests pass)
+- `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; updates existing symbols in place and appends new symbols at EOF; commits only after whole-file type-check and tests pass)
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
-- `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
+- `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
