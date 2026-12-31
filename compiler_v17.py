@@ -728,6 +728,64 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
     loop_stack: List[int] = []  # stores depth of the enclosing while/loop's inner `loop`
     loop_has_break: List[bool] = []  # tracks whether current loop executes a break
     arena_stack: List[Tuple[int, int]] = []  # (mark_local_idx, len(loop_stack) on entry)
+    var_arena_depth: Dict[int, int] = {}  # local_idx -> arena depth where value may reside
+
+    def is_heap_ref_type(ty: str) -> bool:
+        return ty not in ('i32', 'bool', 'Unit', '⊥')
+
+    def expr_arena_depth(n: Any, cur_e: Dict[str, Tuple[int, str]]) -> int:
+        if isinstance(n, Atom):
+            if n.kind == 'IDENT' and n.value in cur_e:
+                return var_arena_depth.get(cur_e[n.value][0], 0)
+            return 0
+        if isinstance(n, Form):
+            if n.kind == 'BRACE' and n.items:
+                return expr_arena_depth(n.items[-1], cur_e)
+            if n.kind == 'ANGLE' and n.items and isinstance(n.items[0], Atom):
+                h = n.items[0].value
+                if h in ('new', 'bytes_new', 'vec_new', 'vec_to_bytes', 'list_new'):
+                    return len(arena_stack)
+                if h == 'let':
+                    a = {}
+                    it_l = n.items[1:]
+                    for ii in range(0, len(it_l) - 1, 2):
+                        if isinstance(it_l[ii], Atom):
+                            a[it_l[ii].value] = it_l[ii + 1]
+                    if ':in' in a:
+                        return expr_arena_depth(a[':in'], cur_e)
+                    return 0
+                if h == 'if':
+                    a = {}
+                    it_l = n.items[1:]
+                    for ii in range(0, len(it_l) - 1, 2):
+                        if isinstance(it_l[ii], Atom):
+                            a[it_l[ii].value] = it_l[ii + 1]
+                    return max(expr_arena_depth(a.get(':then'), cur_e), expr_arena_depth(a.get(':else'), cur_e))
+                if h in ('cond', 'match'):
+                    mx = 0
+                    it_l = n.items[1:]
+                    for ii in range(0, len(it_l) - 1, 2):
+                        if isinstance(it_l[ii], Atom) and it_l[ii].value == ':cases' and isinstance(it_l[ii + 1], Form):
+                            for cpair in it_l[ii + 1].items:
+                                if isinstance(cpair, Form) and len(cpair.items) == 2:
+                                    mx = max(mx, expr_arena_depth(cpair.items[1], cur_e))
+                        elif isinstance(it_l[ii], Atom) and it_l[ii].value == ':else':
+                            mx = max(mx, expr_arena_depth(it_l[ii + 1], cur_e))
+                    return mx
+        return 0
+
+    def check_store_escape(target_node: Any, val_node: Any, val_ty: str, cur_e: Dict[str, Tuple[int, str]], err_node: Any, ctx: str):
+        if not arena_stack or not is_heap_ref_type(val_ty):
+            return
+        vd = expr_arena_depth(val_node, cur_e)
+        td = expr_arena_depth(target_node, cur_e)
+        if vd > td:
+            raise CompileError(
+                "E_ARENA_ESCAPE",
+                f"Cannot store arena-allocated '{val_ty}' (depth {vd}) into outer {ctx} (depth {td}) (prevents dangling pointers)",
+                err_node.line, err_node.col,
+                expected=f"arena_depth<={td}", actual=f"arena_depth={vd}"
+            )
 
     def unify_types(t1: str, t2: str) -> Optional[str]:
         if t1 == '⊥':
@@ -839,6 +897,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                                 path_stack.pop()
                             idx = alloc_local(vt.value)
                             block_env[vn.value] = (idx, vt.value)
+                            var_arena_depth[idx] = expr_arena_depth(args[':val'], block_env) if is_heap_ref_type(vt.value) else 0
                             code.extend(ic)
                             code.append(0x21)
                             code.extend(encode_uleb128(idx))
@@ -991,6 +1050,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             idx = alloc_local(vt.value)
             new_env = dict(cur_env)
             new_env[vn.value] = (idx, vt.value)
+            var_arena_depth[idx] = expr_arena_depth(args[':val'], cur_env) if is_heap_ref_type(vt.value) else 0
             bt, bc = emit(args[':in'], new_env)
             return bt, ic + b'\x21' + encode_uleb128(idx) + bc
 
@@ -1003,6 +1063,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             vt, vc = emit(args[':val'], cur_env)
             if vt != vty:
                 raise CompileError("E_TYPE_MISMATCH", f"Assignment to '{vn.value}'", args[':val'].line, args[':val'].col, expected=vty, actual=vt)
+            check_store_escape(vn, args[':val'], vt, cur_env, args[':val'], f"variable '{vn.value}'")
             return 'Unit', vc + b'\x21' + encode_uleb128(idx)
 
         if op == 'when':
@@ -1281,6 +1342,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             tt, tc = emit(args[':to'], cur_env)
             if tt != ftype:
                 raise CompileError("E_TYPE_MISMATCH", f"Field '{fn.value}' of '{vt}'", args[':to'].line, args[':to'].col, expected=ftype, actual=tt)
+            check_store_escape(args[':val'], args[':to'], tt, cur_env, args[':to'], f"field '{vt}.{fn.value}'")
             return 'Unit', vc + tc + b'\x36\x02' + encode_uleb128(off)
 
         # --- Fixed Bytes ---
@@ -1550,6 +1612,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             elem_ty = lt[5:-1]
             if vt != elem_ty:
                 raise CompileError("E_TYPE_MISMATCH", f":val must be {elem_ty}", args[':val'].line, args[':val'].col, expected=elem_ty, actual=vt)
+            check_store_escape(args[':list'], args[':val'], vt, cur_env, args[':val'], f"{lt}")
             l_tmp, i_tmp, v_tmp = alloc_local('i32'), alloc_local('i32'), alloc_local('i32')
             code = (
                 lc + b'\x21' + encode_uleb128(l_tmp) +
@@ -1572,6 +1635,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             elem_ty = lt[5:-1]
             if xt != elem_ty:
                 raise CompileError("E_TYPE_MISMATCH", f":val must be {elem_ty}", args[':val'].line, args[':val'].col, expected=elem_ty, actual=xt)
+            check_store_escape(args[':list'], args[':val'], xt, cur_env, args[':val'], f"{lt}")
             l_tmp, x_tmp = alloc_local('i32'), alloc_local('i32')
             len_tmp, cap_tmp, new_cap, new_data = alloc_local('i32'), alloc_local('i32'), alloc_local('i32'), alloc_local('i32')
             code = (

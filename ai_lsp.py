@@ -264,15 +264,17 @@ def collect_spans_with_imports(path: str, seen: set = None, is_root: bool = True
 
 
 def cmd_symbols(path: str):
+    t0 = time.perf_counter()
     items = collect_spans_with_imports(path)
     summary = [
         {k: v for k, v in it.items() if k not in ('start', 'end', 'text')}
         for it in items
     ]
-    print(json.dumps({"ok": True, "symbols": summary}, ensure_ascii=False, indent=2))
+    print(json.dumps({"ok": True, "symbols": summary, "elapsed_ms": _ms(t0)}, ensure_ascii=False, indent=2))
 
 
 def cmd_slice(path: str, sym_name: str):
+    t0 = time.perf_counter()
     items = collect_spans_with_imports(path)
     fns_by_name = {it["name"]: it for it in items if it["kind"] == "fn"}
     structs_by_name = {it["name"]: it for it in items if it["kind"] == "struct"}
@@ -281,7 +283,7 @@ def cmd_slice(path: str, sym_name: str):
 
     target = fns_by_name.get(sym_name) or structs_by_name.get(sym_name) or consts_by_name.get(sym_name) or tests_by_name.get(sym_name)
     if not target:
-        print(json.dumps({"ok": False, "error": f"Symbol '{sym_name}' not found"}))
+        print(json.dumps({"ok": False, "elapsed_ms": _ms(t0), "error": f"Symbol '{sym_name}' not found"}))
         sys.exit(1)
 
     callee_sigs = [
@@ -309,6 +311,7 @@ def cmd_slice(path: str, sym_name: str):
         "callee_signatures": callee_sigs,
         "struct_definitions": struct_defs,
         "callers": callers,
+        "elapsed_ms": _ms(t0),
     }, ensure_ascii=False, indent=2))
 
 
@@ -480,7 +483,7 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
         if not isinstance(ops, list) or not ops:
             raise ValueError("Manifest must be a non-empty JSON list")
     except Exception as e:
-        print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": str(e)}}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": str(e)}}, ensure_ascii=False))
         sys.exit(1)
 
     with open(path, 'r', encoding='utf-8') as f:
@@ -489,7 +492,7 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
     applied = []
     for idx, op in enumerate(ops):
         if not isinstance(op, dict) or "symbol" not in op:
-            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
             sys.exit(1)
         sym_name = op["symbol"]
         op_kind = op.get("kind")
