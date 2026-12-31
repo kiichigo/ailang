@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -380,29 +381,41 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
     }, ensure_ascii=False))
 
 
+def _ms(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000.0, 2)
+
+
 def cmd_check(path: str):
+    t0 = time.perf_counter()
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     try:
         wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
     except comp.CompileError as e:
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
-    print(json.dumps({"ok": True, "wasm_bytes": len(wasm), "test_count": len(test_names), "tests": test_names}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "wasm_bytes": len(wasm), "test_count": len(test_names), "tests": test_names, "elapsed_ms": _ms(t0)}, ensure_ascii=False))
 
 
 def cmd_test(path: str, wasm_out: str):
+    t0 = time.perf_counter()
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     try:
+        t_c = time.perf_counter()
         wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
+        compile_ms = _ms(t_c)
     except comp.CompileError as e:
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
     with open(wasm_out, 'wb') as f:
         f.write(wasm)
+    t_t = time.perf_counter()
     test_res = run_wasm_tests(wasm_out, test_names)
-    print(json.dumps({"ok": test_res.get("all_passed", False), "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
+    test_ms = _ms(t_t)
+    print(json.dumps({"ok": test_res.get("all_passed", False), "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
 
 
 def cmd_delete(path: str, sym_name: str, wasm_out: str):
@@ -515,6 +528,255 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
     print(json.dumps({"ok": True, "committed": True, "applied": applied, "wasm_bytes": len(wasm), "tests": test_res}, ensure_ascii=False))
 
 
+
+def _make_line_starts(src: str) -> List[int]:
+    starts = [0]
+    for idx, ch in enumerate(src):
+        if ch == '\n':
+            starts.append(idx + 1)
+    return starts
+
+
+def _node_span(src: str, line_starts: List[int], node: Any):
+    start_off = line_starts[node.line - 1] + (node.col - 1)
+    n = len(src)
+    if isinstance(node, comp.Form):
+        depth = 0
+        i = start_off
+        while i < n:
+            c = src[i]
+            if c == "'":
+                if i + 1 < n and src[i + 1] == '\\':
+                    i += 4
+                elif i + 2 < n and src[i + 2] == "'":
+                    i += 3
+                else:
+                    i += 1
+                    while i < n and src[i] != "'":
+                        i += 1
+                    i += 1
+                continue
+            elif c == 'b' and i + 1 < n and src[i + 1] == '"':
+                i += 2
+                while i < n and src[i] != '"':
+                    if src[i] == '\\':
+                        i += 2
+                    else:
+                        i += 1
+                i += 1
+                continue
+            elif c == ';':
+                while i < n and src[i] != '\n':
+                    i += 1
+                continue
+            elif c in ('⟨', '⟦', '⦃', '('):
+                depth += 1
+            elif c in ('⟩', '⟧', '⦄', ')'):
+                depth -= 1
+                if depth == 0:
+                    return start_off, i + 1
+            i += 1
+        return start_off, n
+    # Atom span
+    i = start_off
+    if i < n and src[i] == 'b' and i + 1 < n and src[i + 1] == '"':
+        i += 2
+        while i < n and src[i] != '"':
+            i += 2 if src[i] == '\\' else 1
+        return start_off, i + 1
+    if i < n and src[i] == "'":
+        if i + 1 < n and src[i + 1] == '\\':
+            return start_off, min(n, i + 4)
+        if i + 2 < n and src[i + 2] == "'":
+            return start_off, min(n, i + 3)
+    while i < n and src[i] not in (' ', '\t', '\n', '\r', ';', '⟨', '⟩', '⟦', '⟧', '⦃', '⦄', '(', ')'):
+        i += 1
+    return start_off, i
+
+
+def _parse_ast_path(ast_path: str) -> List[str]:
+    return [seg for seg in ast_path.strip().split('.') if seg]
+
+
+def _get_labeled_child(form: comp.Form, label: str):
+    items = form.items[1:]
+    for i in range(0, len(items) - 1, 2):
+        k, v = items[i], items[i + 1]
+        if isinstance(k, comp.Atom) and k.value == label:
+            return v
+    return None
+
+
+def _resolve_ast_slot(forms: List[Any], ast_path: str):
+    """Resolve ast_path to (parent_list, index, target_node) for pure AST replacement."""
+    segs = _parse_ast_path(ast_path)
+    if not segs:
+        raise ValueError("Empty ast_path")
+    root = segs[0]
+    if root.startswith('fn[') and root.endswith(']'):
+        kind, name = 'fn', root[3:-1]
+    elif root.startswith('test[') and root.endswith(']'):
+        kind, name = 'test', root[5:-1]
+    else:
+        raise ValueError(f"Root segment must be fn[name] or test[name], got '{root}'")
+
+    parent_list = forms
+    parent_idx = -1
+    cur = None
+    for idx_f, f in enumerate(forms):
+        if isinstance(f, comp.Form) and f.kind == 'ANGLE' and f.items and isinstance(f.items[0], comp.Atom) and f.items[0].value == kind:
+            nm = _get_labeled_child(f, ':name')
+            if isinstance(nm, comp.Atom) and nm.value == name:
+                parent_idx = idx_f
+                cur = f
+                break
+    if cur is None:
+        raise KeyError(f"Symbol '{kind}[{name}]' not found")
+
+    for seg in segs[1:]:
+        if seg.startswith(':') and isinstance(cur, comp.Form) and cur.kind == 'ANGLE':
+            found_i = None
+            for i in range(1, len(cur.items) - 1, 2):
+                k = cur.items[i]
+                if isinstance(k, comp.Atom) and k.value == seg:
+                    found_i = i + 1
+                    break
+            if found_i is None:
+                raise KeyError(f"Label '{seg}' not found on '{cur.items[0].value}'")
+            parent_list = cur.items
+            parent_idx = found_i
+            cur = cur.items[found_i]
+        elif seg.startswith('[') and seg.endswith(']'):
+            idx = int(seg[1:-1])
+            if not isinstance(cur, comp.Form):
+                raise KeyError(f"Index '{seg}' cannot be applied to atom")
+            if idx < 0 or idx >= len(cur.items):
+                raise KeyError(f"Index '{seg}' out of range (len={len(cur.items)})")
+            parent_list = cur.items
+            parent_idx = idx
+            cur = cur.items[idx]
+        elif seg.startswith('let[') and seg.endswith(']'):
+            lname = seg[4:-1]
+            if not isinstance(cur, comp.Form):
+                raise KeyError(f"Segment '{seg}' requires a form")
+            if cur.kind == 'ANGLE' and cur.items and isinstance(cur.items[0], comp.Atom) and cur.items[0].value == 'let':
+                nm = _get_labeled_child(cur, ':name')
+                if isinstance(nm, comp.Atom) and nm.value == lname:
+                    continue
+            found_i = None
+            for i, it in enumerate(cur.items):
+                if isinstance(it, comp.Form) and it.kind == 'ANGLE' and it.items and isinstance(it.items[0], comp.Atom) and it.items[0].value == 'let':
+                    nm = _get_labeled_child(it, ':name')
+                    if isinstance(nm, comp.Atom) and nm.value == lname:
+                        found_i = i
+                        break
+            if found_i is None:
+                raise KeyError(f"let[{lname}] not found")
+            parent_list = cur.items
+            parent_idx = found_i
+            cur = cur.items[found_i]
+        else:
+            if isinstance(cur, comp.Form) and cur.kind == 'ANGLE' and cur.items and isinstance(cur.items[0], comp.Atom):
+                if cur.items[0].value == seg:
+                    continue
+                if cur.items[0].value == 'let':
+                    for i in range(1, len(cur.items) - 1, 2):
+                        k, v = cur.items[i], cur.items[i + 1]
+                        if isinstance(k, comp.Atom) and k.value == ':val':
+                            if isinstance(v, comp.Form) and v.kind == 'ANGLE' and v.items and isinstance(v.items[0], comp.Atom) and v.items[0].value == seg:
+                                parent_list = cur.items
+                                parent_idx = i + 1
+                                cur = v
+                                break
+                    else:
+                        raise KeyError(f"Segment '{seg}' does not match current node")
+                    continue
+            raise KeyError(f"Segment '{seg}' does not match current node")
+    return parent_list, parent_idx, cur
+
+
+def cmd_serialize(path: str):
+    t0 = time.perf_counter()
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    try:
+        forms = comp.parse_forms(comp.tokenize(src))
+        out = comp.serialize_forms(forms)
+    except comp.CompileError as e:
+        e.payload["elapsed_ms"] = _ms(t0)
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "source": out, "elapsed_ms": _ms(t0)}, ensure_ascii=False))
+
+
+def cmd_patch(path: str, ast_path: str, snippet_path: str, wasm_out: str, run_tests: bool = True):
+    t0 = time.perf_counter()
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    if snippet_path == '-':
+        snippet = sys.stdin.read().strip()
+    else:
+        with open(snippet_path, 'r', encoding='utf-8') as f:
+            snippet = f.read().strip()
+
+    try:
+        snip_forms = comp.parse_forms(comp.tokenize(snippet))
+        if len(snip_forms) != 1:
+            raise ValueError(f"Snippet must contain exactly 1 expression/form, found {len(snip_forms)}")
+        snip_node = snip_forms[0]
+    except Exception as e:
+        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
+        sys.exit(1)
+
+    try:
+        forms = comp.parse_forms(comp.tokenize(src))
+        parent_list, parent_idx, target = _resolve_ast_slot(forms, ast_path)
+    except Exception as e:
+        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_AST_PATH", "ast_path": ast_path, "message": str(e)}}, ensure_ascii=False))
+        sys.exit(1)
+
+    old_ser = comp.serialize_ast(target)
+    new_ser = comp.serialize_ast(snip_node)
+    # Pure AST mutation in memory (no text slicing/re-parsing)
+    parent_list[parent_idx] = snip_node
+
+    try:
+        t_c = time.perf_counter()
+        wasm, test_names = comp.check_and_compile_root_forms(forms, base_dir=os.path.dirname(os.path.abspath(path)))
+        compile_ms = _ms(t_c)
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+
+    with open(wasm_out, 'wb') as f:
+        f.write(wasm)
+    t_t = time.perf_counter()
+    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_ms = _ms(t_t)
+    if not test_res.get("all_passed", False):
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        sys.exit(1)
+
+    # Canonical serialization from the mutated AST
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(comp.serialize_forms(forms))
+
+    print(json.dumps({
+        "ok": True,
+        "committed": True,
+        "mode": "pure_ast",
+        "ast_path": ast_path,
+        "replaced": old_ser,
+        "with": new_ser,
+        "wasm_bytes": len(wasm),
+        "compile_ms": compile_ms,
+        "test_ms": test_ms,
+        "elapsed_ms": _ms(t0),
+        "tests": test_res,
+    }, ensure_ascii=False))
+
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'symbols':
@@ -529,12 +791,18 @@ if __name__ == '__main__':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]
         cmd_batch_upsert(args[0], args[1], args[2], run_tests=do_test)
+    elif cmd == 'patch':
+        args = [a for a in sys.argv[2:] if a != '--no-test']
+        do_test = '--no-test' not in sys.argv[2:]
+        cmd_patch(args[0], args[1], args[2], args[3], run_tests=do_test)
     elif cmd == 'delete':
         cmd_delete(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == 'check':
         cmd_check(sys.argv[2])
+    elif cmd == 'serialize':
+        cmd_serialize(sys.argv[2])
     elif cmd == 'test':
         cmd_test(sys.argv[2], sys.argv[3])
     else:
-        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|delete|test] ...", file=sys.stderr)
+        print("Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|patch [--no-test]|serialize|delete|test] ...", file=sys.stderr)
         sys.exit(1)

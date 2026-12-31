@@ -427,8 +427,99 @@ def expand_imports(src: str, base_dir: str, seen: set, stack: set, is_root: bool
     return out
 
 
+FORM_DELIMS = {
+    'ANGLE': ('⟨', '⟩'),
+    'BRACK': ('⟦', '⟧'),
+    'BRACE': ('⦃', '⦄'),
+    'PAREN': ('(', ')'),
+}
+
+
+def _escape_bytes_lit(data: bytes) -> str:
+    out = ['b"']
+    for b in data:
+        if b == ord('\\'):
+            out.append('\\\\')
+        elif b == ord('"'):
+            out.append('\\"')
+        elif b == ord('\n'):
+            out.append('\\n')
+        elif b == ord('\r'):
+            out.append('\\r')
+        elif b == ord('\t'):
+            out.append('\\t')
+        elif b == 0:
+            out.append('\\0')
+        elif 32 <= b < 127:
+            out.append(chr(b))
+        else:
+            out.append(f'\\x{b:02x}')
+    out.append('"')
+    return ''.join(out)
+
+
+def serialize_ast(node: Any) -> str:
+    if isinstance(node, Atom):
+        if node.kind == 'INT':
+            return str(node.value)
+        if node.kind == 'BOOL':
+            return 'true' if node.value else 'false'
+        if node.kind == 'BYTES_LIT':
+            return _escape_bytes_lit(node.value)
+        return str(node.value)
+    if isinstance(node, Form):
+        op_c, cl_c = FORM_DELIMS[node.kind]
+        return op_c + ' '.join(serialize_ast(it) for it in node.items) + cl_c
+    raise TypeError(f"Unsupported AST node: {type(node)}")
+
+
+def serialize_forms(forms: List[Any]) -> str:
+    return '\n'.join(serialize_ast(f) for f in forms) + ('\n' if forms else '')
+
+
+def expand_imports_from_forms(forms: List[Any], base_dir: str, seen_files: set, loading_stack: set, is_root: bool = False) -> List[Any]:
+    out: List[Any] = []
+    for node in forms:
+        if isinstance(node, Form) and node.kind == 'ANGLE' and node.items:
+            head = node.items[0]
+            if isinstance(head, Atom) and head.kind == 'IDENT' and head.value == 'import':
+                args = extract_labeled_args(node.items[1:], node.line, node.col, [':path'])
+                path_node = args[':path']
+                if not isinstance(path_node, Atom) or path_node.kind != 'BYTES_LIT':
+                    raise CompileError("E_SYNTAX", "import :path must be b\"...\"", path_node.line, path_node.col)
+                rel = path_node.value.decode('utf-8')
+                full = os.path.realpath(os.path.join(base_dir, rel))
+                if full in loading_stack:
+                    raise CompileError("E_IMPORT_CYCLE", f"Cyclic import detected: '{rel}'", node.line, node.col)
+                if full in seen_files:
+                    continue
+                if not os.path.exists(full):
+                    raise CompileError("E_IMPORT_NOT_FOUND", f"Import file not found: '{rel}'", path_node.line, path_node.col)
+                seen_files.add(full)
+                loading_stack.add(full)
+                with open(full, 'r', encoding='utf-8') as f:
+                    imp_src = f.read()
+                imp_forms = expand_imports(imp_src, os.path.dirname(full), seen_files, loading_stack, is_root=False)
+                loading_stack.remove(full)
+                out.extend(imp_forms)
+                continue
+            if not is_root and isinstance(head, Atom) and head.kind == 'IDENT' and head.value == 'test':
+                continue
+        out.append(node)
+    return out
+
+
 def check_and_compile(src: str, base_dir: str = '.') -> Tuple[bytes, List[str]]:
     forms = expand_imports(src, os.path.realpath(base_dir), set(), set(), is_root=True)
+    return check_and_compile_forms(forms)
+
+
+def check_and_compile_root_forms(root_forms: List[Any], base_dir: str = '.') -> Tuple[bytes, List[str]]:
+    forms = expand_imports_from_forms(root_forms, os.path.realpath(base_dir), set(), set(), is_root=True)
+    return check_and_compile_forms(forms)
+
+
+def check_and_compile_forms(forms: List[Any]) -> Tuple[bytes, List[str]]:
 
     structs: Dict[str, StructDef] = {}
     # Pass 1a: collect struct names first (allows self/mutual references if needed)
@@ -644,6 +735,22 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
         if t1 == t2:
             return t1
         return None
+
+    def emit_ensure_heap() -> bytes:
+        end_l = alloc_local('i32')
+        cur_l = alloc_local('i32')
+        return (
+            b'\x23\x00\x21' + encode_uleb128(end_l) +
+            b'\x3f\x00\x41\x10\x74\x21' + encode_uleb128(cur_l) +
+            b'\x20' + encode_uleb128(end_l) + b'\x20' + encode_uleb128(cur_l) + b'\x4b' +
+            b'\x04\x40' +
+            b'\x20' + encode_uleb128(end_l) + b'\x20' + encode_uleb128(cur_l) + b'\x6b' +
+            b'\x41\xff\xff\x03\x6a' +
+            b'\x41\x10\x76' +
+            b'\x40\x00' +
+            b'\x41\x7f\x46\x04\x40\x00\x0b' +
+            b'\x0b'
+        )
 
     def emit(node: Any, cur_env: Dict[str, Tuple[int, str]]) -> Tuple[str, bytes]:
         try:
@@ -1105,6 +1212,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             # ptr = heap_ptr; heap_ptr += size
             code.extend(b'\x23\x00\x22' + encode_uleb128(ptr_tmp))
             code.extend(b'\x41' + encode_sleb128(sdef.size) + b'\x6a\x24\x00')
+            code.extend(emit_ensure_heap())
             for fname, ftype in sdef.fields:
                 off, _ = sdef.offsets[fname]
                 vt, vc = emit(fvals[f":{fname}"], cur_env)
@@ -1157,9 +1265,9 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 lc + b'\x22' + encode_uleb128(len_tmp) +
                 b'\x41\x00\x48\x04\x40\x00\x0b' +
                 b'\x23\x00\x22' + encode_uleb128(ptr_tmp) +
-                b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +
-                b'\x20' + encode_uleb128(ptr_tmp) + b'\x41\x04\x6a' +
-                b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' +
+                b'\x41\x04\x6a' +
+                b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' + emit_ensure_heap() +
+                b'\x20' + encode_uleb128(ptr_tmp) + b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +
                 b'\x20' + encode_uleb128(ptr_tmp)
             )
             return 'Bytes', code
@@ -1224,7 +1332,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x08\x48\x04\x40\x41\x08\x21' + encode_uleb128(cap_tmp) + b'\x0b' +
                 b'\x23\x00\x22' + encode_uleb128(hdr_tmp) +
                 b'\x41\x0c\x6a\x22' + encode_uleb128(data_tmp) +
-                b'\x20' + encode_uleb128(cap_tmp) + b'\x6a\x24\x00' +
+                b'\x20' + encode_uleb128(cap_tmp) + b'\x6a\x24\x00' + emit_ensure_heap() +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x41\x00\x36\x02\x00' +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x20' + encode_uleb128(cap_tmp) + b'\x36\x02\x04' +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x20' + encode_uleb128(data_tmp) + b'\x36\x02\x08' +
@@ -1276,7 +1384,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x46\x04\x40' +
                     b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x02\x6c\x21' + encode_uleb128(new_cap) +
                     b'\x23\x00\x22' + encode_uleb128(new_data) +
-                    b'\x20' + encode_uleb128(new_cap) + b'\x6a\x24\x00' +
+                    b'\x20' + encode_uleb128(new_cap) + b'\x6a\x24\x00' + emit_ensure_heap() +
                     b'\x20' + encode_uleb128(new_data) +
                     b'\x20' + encode_uleb128(v_tmp) + b'\x28\x02\x08' +
                     b'\x20' + encode_uleb128(len_tmp) +
@@ -1303,9 +1411,9 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x28\x02\x00\x21' + encode_uleb128(len_tmp) +            # len_tmp = v.len
                 b'\x20' + encode_uleb128(v_tmp) + b'\x28\x02\x08\x21' + encode_uleb128(src_tmp) +  # src_tmp = v.data_ptr
                 b'\x23\x00\x22' + encode_uleb128(dst_tmp) +                # dst_tmp = heap
-                b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +     # Bytes.len = len_tmp
-                b'\x20' + encode_uleb128(dst_tmp) + b'\x41\x04\x6a' +     # dst_tmp + 4
-                b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' +     # heap = dst_tmp + 4 + len_tmp
+                b'\x41\x04\x6a' +                                          # dst_tmp + 4
+                b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' + emit_ensure_heap() +  # heap = dst_tmp + 4 + len_tmp
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +  # Bytes.len = len_tmp
                 b'\x41\x00\x21' + encode_uleb128(i_tmp) +                  # i = 0
                 b'\x02\x40\x03\x40' +                                     # block; loop
                 b'\x20' + encode_uleb128(i_tmp) + b'\x20' + encode_uleb128(len_tmp) + b'\x4e\x0d\x01' +  # if i >= len: break
@@ -1334,7 +1442,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x08\x48\x04\x40\x41\x08\x21' + encode_uleb128(cap_tmp) + b'\x0b' +
                 b'\x23\x00\x22' + encode_uleb128(hdr_tmp) +
                 b'\x41\x0c\x6a\x22' + encode_uleb128(data_tmp) +
-                b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x02\x74\x6a\x24\x00' +
+                b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x02\x74\x6a\x24\x00' + emit_ensure_heap() +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x41\x00\x36\x02\x00' +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x20' + encode_uleb128(cap_tmp) + b'\x36\x02\x04' +
                 b'\x20' + encode_uleb128(hdr_tmp) + b'\x20' + encode_uleb128(data_tmp) + b'\x36\x02\x08' +
@@ -1444,7 +1552,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x46\x04\x40' +
                     b'\x20' + encode_uleb128(cap_tmp) + b'\x41\x02\x6c\x21' + encode_uleb128(new_cap) +
                     b'\x23\x00\x22' + encode_uleb128(new_data) +
-                    b'\x20' + encode_uleb128(new_cap) + b'\x41\x02\x74\x6a\x24\x00' +
+                    b'\x20' + encode_uleb128(new_cap) + b'\x41\x02\x74\x6a\x24\x00' + emit_ensure_heap() +
                     b'\x20' + encode_uleb128(new_data) +
                     b'\x20' + encode_uleb128(l_tmp) + b'\x28\x02\x08' +
                     b'\x20' + encode_uleb128(len_tmp) + b'\x41\x02\x74' +

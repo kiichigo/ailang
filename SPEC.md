@@ -1,4 +1,4 @@
-# AI-Lang (Phase 34) Specification
+# AI-Lang (Phase 35) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -32,7 +32,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `ByteVec` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`u8 data[len]` at `data_ptr`)
 - `List<T>` (`hdr`): `[i32 len at hdr+0][i32 cap at hdr+4][i32 data_ptr at hdr+8]` (`i32` slots/refs at `data_ptr + idx*4`)
 - `struct` (`ptr`): fields packed in declaration order as 4-byte `i32` slots (`ptr + field_idx*4`)
-- Global `0` is the bump allocator heap pointer (internal). Linear memory is **4 pages (256 KB) fixed** with no GC; allocating structs/buffers inside large loops without `with_arena` or scratch reuse traps with `memory access out of bounds`. `bytes_new` and other allocators are compiler built-ins (not exported WASM functions); when calling exported functions from JS with `Bytes` arguments, write input structs near the end of linear memory (or grow memory) so they do not collide with the heap starting near offset `0`.
+- Global `0` is the bump allocator heap pointer (internal). Linear memory starts at 4 pages (256 KB) and **automatically expands via `memory.grow`** whenever the bump allocator exceeds current memory (trapping only if the host refuses further growth); there is no GC, so use `with_arena` or scratch reuse to avoid unnecessary memory growth inside large loops. `bytes_new` and other allocators are compiler built-ins (not exported WASM functions); when calling exported functions from JS with `Bytes` arguments, write input structs near the end of linear memory (or grow memory) so they do not collide with the heap starting near offset `0`.
 
 ## Top-Level Forms, Modules & Standard Library
 ```text
@@ -133,10 +133,12 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
 - `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (for `import` forms, pass the `:path` string e.g. `std_bytes.ai` as `<symbol>`)
 - `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; updates existing symbols in place and appends new symbols at EOF; commits only after whole-file type-check and tests pass)
+- `python3 ailang/ai_lsp.py patch [--no-test] <file.ai> <ast_path> <snippet.ai|-> <out.wasm>` (pure-AST atomic branch replacement using `ast_path`: mutates the in-memory AST node directly, compiles from AST without text re-parsing, runs tests, rolls back on failure, and writes canonical serialized `.ai` on commit; also includes `compile_ms`/`test_ms`/`elapsed_ms`)
+- `python3 ailang/ai_lsp.py serialize <file.ai>` (emits canonical AST-serialized single-line-per-form `.ai` source with `elapsed_ms`)
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
 
-## Notes & Idioms (Phase 34)
+## Notes & Idioms (Phase 35)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.

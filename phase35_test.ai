@@ -1,0 +1,57 @@
+; Phase 35 verification tests: auto memory.grow past 256 KB across all allocators (spec: Phase 35)
+
+⟨struct :name Triple :fields ⟦(a i32) (b i32) (c i32)⟧⟩
+
+⟨fn :name grow_bytes_test :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨bytes_new :len 350_000⟩⟩
+  ⟨bytes_set :buf buf :idx 0 :val 17⟩
+  ⟨bytes_set :buf buf :idx 349_999 :val 42⟩
+  ⟨+ ⟨bytes_get :buf buf :idx 0⟩ ⟨bytes_get :buf buf :idx 349_999⟩⟩
+⦄⟩
+
+⟨fn :name grow_structs_test :params ⟦⟧ :ret i32 :effects alloc :body ⦃
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 30_000⟩ :body ⦃
+    ⟨let :name t :type Triple :val ⟨new :type Triple :fields ⟦:a i :b ⟨+ i 1⟩ :c ⟨+ i 2⟩⟧⟩⟩
+    ⟨≔ :var acc :val ⟨+ acc ⟨get :val t :field c⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  acc
+⦄⟩
+
+⟨fn :name grow_vec_and_copy_test :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 300_000⟩ :body ⦃
+    ⟨vec_push :vec v :val ⟨% i 251⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name bs :type Bytes :val ⟨vec_to_bytes :vec v⟩⟩
+  ⟨+ ⟨bytes_len :buf bs⟩ ⟨bytes_get :buf bs :idx 299_999⟩⟩
+⦄⟩
+
+⟨fn :name grow_list_test :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name xs :type List<i32> :val ⟨list_new :elem i32 :cap 8⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 80_000⟩ :body ⦃
+    ⟨list_push :list xs :val i⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨+ ⟨list_len :list xs⟩ ⟨list_get :list xs :idx 79_999⟩⟩
+⦄⟩
+
+⟨fn :name grow_with_arena_test :params ⟦⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name out :type i32 :val ⟨with_arena :body ⦃
+    ⟨let :name b :type Bytes :val ⟨bytes_new :len 300_000⟩⟩
+    ⟨bytes_set :buf b :idx 299_999 :val 99⟩
+    ⟨bytes_get :buf b :idx 299_999⟩
+  ⦄⟩⟩
+  out
+⦄⟩
+
+⟨test :name test_grow_bytes_350k :body ⦃ ⟨call :fn grow_bytes_test :args ⟦⟧⟩ ⦄ :expect 59⟩
+⟨test :name test_grow_structs_360k :body ⦃ ⟨call :fn grow_structs_test :args ⟦⟧⟩ ⦄ :expect 450045000⟩
+⟨test :name test_grow_vec_to_bytes_600k :body ⦃ ⟨call :fn grow_vec_and_copy_test :args ⟦⟧⟩ ⦄ :expect 300054⟩
+⟨test :name test_grow_list_320k :body ⦃ ⟨call :fn grow_list_test :args ⟦⟧⟩ ⦄ :expect 159999⟩
+⟨test :name test_grow_with_arena_300k :body ⦃ ⟨call :fn grow_with_arena_test :args ⟦⟧⟩ ⦄ :expect 99⟩

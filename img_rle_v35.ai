@@ -1,0 +1,333 @@
+; img_rle_v35.ai - 256x256 RGB image render, RLE codec, Adler-32 checksum, and PPM P6 serializer
+
+⟨import :path b"std_bytes.ai"⟩
+
+⟨const :name IMG_W :type i32 :val 256⟩
+⟨const :name IMG_H :type i32 :val 256⟩
+⟨const :name PIXEL_BYTES :type i32 :val 196_608⟩
+⟨const :name PPM_HEADER_LEN :type i32 :val 15⟩
+⟨const :name PPM_TOTAL_LEN :type i32 :val 196_623⟩
+⟨const :name ADLER_MOD :type i32 :val 65_521⟩
+
+; Deterministic, overflow-safe RGB channel functions for (x, y) in [0..255].
+; Uses 16px/8px bands so the image has both 2D gradients and real RLE runs.
+⟨fn :name pixel_r :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨* ⟨>>u ⟨& x 0xff⟩ 4⟩ 17⟩
+⦄⟩
+
+⟨fn :name pixel_g :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨* ⟨>>u ⟨& y 0xff⟩ 4⟩ 17⟩
+⦄⟩
+
+⟨fn :name pixel_b :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨% ⟨+ ⟨* ⟨>>u ⟨& x 0xff⟩ 3⟩ 13⟩ ⟨* ⟨>>u ⟨& y 0xff⟩ 3⟩ 29⟩⟩ 256⟩
+⦄⟩
+
+; Render 256x256 RGB image (row-major, 3 bytes/pixel -> 196,608 bytes).
+⟨fn :name render_image :params ⟦⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name buf :type Bytes :val ⟨bytes_new :len PIXEL_BYTES⟩⟩
+  ⟨let :name y :type i32 :val 0⟩
+  ⟨let :name off :type i32 :val 0⟩
+  ⟨while :cond ⟨< y IMG_H⟩ :body ⦃
+    ⟨let :name x :type i32 :val 0⟩
+    ⟨while :cond ⟨< x IMG_W⟩ :body ⦃
+      ⟨bytes_set :buf buf :idx off :val ⟨call :fn pixel_r :args ⟦:x x :y y⟧⟩⟩
+      ⟨bytes_set :buf buf :idx ⟨+ off 1⟩ :val ⟨call :fn pixel_g :args ⟦:x x :y y⟧⟩⟩
+      ⟨bytes_set :buf buf :idx ⟨+ off 2⟩ :val ⟨call :fn pixel_b :args ⟦:x x :y y⟧⟩⟩
+      ⟨≔ :var off :val ⟨+ off 3⟩⟩
+      ⟨≔ :var x :val ⟨+ x 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var y :val ⟨+ y 1⟩⟩
+  ⦄⟩
+  buf
+⦄⟩
+
+; Pixel-level RLE encoder: [count:u8 (1..255)][R:u8][G:u8][B:u8]
+⟨fn :name rle_encode_rgb :params ⟦(src Bytes) (width i32) (height i32)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 256⟩⟩
+  ; 8-byte RLE2 header: magic "RLE2" + width u16 LE + height u16 LE
+  ⟨vec_push :vec out :val 'R'⟩
+  ⟨vec_push :vec out :val 'L'⟩
+  ⟨vec_push :vec out :val 'E'⟩
+  ⟨vec_push :vec out :val '2'⟩
+  ⟨vec_push :vec out :val ⟨& width 0xff⟩⟩
+  ⟨vec_push :vec out :val ⟨& ⟨>>u width 8⟩ 0xff⟩⟩
+  ⟨vec_push :vec out :val ⟨& height 0xff⟩⟩
+  ⟨vec_push :vec out :val ⟨& ⟨>>u height 8⟩ 0xff⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨≤ ⟨+ i 3⟩ n⟩ :body ⦃
+    ⟨if :cond ⟨∧ ⟨≤ ⟨+ i 6⟩ n⟩ ⟨call :fn pixels_eq_at :args ⟦:src src :a i :b ⟨+ i 3⟩⟧⟩⟩ :then ⦃
+      ; Repeated run: tag 0x80 | (len - 1), then [R, G, B]
+      ⟨let :name run_len :type i32 :val 2⟩
+      ⟨let :name j :type i32 :val ⟨+ i 6⟩⟩
+      ⟨while :cond ⟨∧ ⟨≤ ⟨+ j 3⟩ n⟩ ⟨< run_len 128⟩ ⟨call :fn pixels_eq_at :args ⟦:src src :a i :b j⟧⟩⟩ :body ⦃
+        ⟨≔ :var run_len :val ⟨+ run_len 1⟩⟩
+        ⟨≔ :var j :val ⟨+ j 3⟩⟩
+      ⦄⟩
+      ⟨vec_push :vec out :val ⟨| 0x80 ⟨- run_len 1⟩⟩⟩
+      ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx i⟩⟩
+      ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx ⟨+ i 1⟩⟩⟩
+      ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx ⟨+ i 2⟩⟩⟩
+      ⟨≔ :var i :val j⟩
+    ⦄ :else ⦃
+      ; Literal run: tag (len - 1), then len * 3 raw RGB bytes
+      ⟨let :name lit_len :type i32 :val 1⟩
+      ⟨let :name j :type i32 :val ⟨+ i 3⟩⟩
+      ⟨while :cond ⟨∧ ⟨≤ ⟨+ j 3⟩ n⟩ ⟨< lit_len 128⟩ ⟨¬ ⟨∧ ⟨≤ ⟨+ j 6⟩ n⟩ ⟨call :fn pixels_eq_at :args ⟦:src src :a j :b ⟨+ j 3⟩⟧⟩⟩⟩⟩ :body ⦃
+        ⟨≔ :var lit_len :val ⟨+ lit_len 1⟩⟩
+        ⟨≔ :var j :val ⟨+ j 3⟩⟩
+      ⦄⟩
+      ⟨vec_push :vec out :val ⟨- lit_len 1⟩⟩
+      ⟨let :name k :type i32 :val i⟩
+      ⟨while :cond ⟨< k j⟩ :body ⦃
+        ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx k⟩⟩
+        ⟨≔ :var k :val ⟨+ k 1⟩⟩
+      ⦄⟩
+      ⟨≔ :var i :val j⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨vec_to_bytes :vec out⟩
+⦄⟩
+
+; Pixel-level RLE decoder: expands [count:u8][R:u8][G:u8][B:u8] packets back to RGB bytes.
+⟨fn :name rle_decode_rgb :params ⟦(rle Bytes)⟧ :ret RleDecodeRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf rle⟩⟩
+  ⟨when :cond ⟨∨ ⟨< n 8⟩ ⟨¬ ⟨call :fn bytes_starts_with :args ⟦:src rle :offset 0 :prefix b"RLE2"⟧⟩⟩⟩ :then ⦃
+    ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width 0 :height 0 :err_code RLE_ERR_HEADER⟧⟩⟩
+  ⦄⟩
+  ⟨let :name width :type i32 :val ⟨| ⟨bytes_get :buf rle :idx 4⟩ ⟨<< ⟨bytes_get :buf rle :idx 5⟩ 8⟩⟩⟩
+  ⟨let :name height :type i32 :val ⟨| ⟨bytes_get :buf rle :idx 6⟩ ⟨<< ⟨bytes_get :buf rle :idx 7⟩ 8⟩⟩⟩
+  ⟨let :name expected_pixels :type i32 :val ⟨* width height⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 256⟩⟩
+  ⟨let :name decoded_pixels :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 8⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨when :cond ⟨≥ decoded_pixels expected_pixels⟩ :then ⦃
+      ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_TRAILING⟧⟩⟩
+    ⦄⟩
+    ⟨let :name tag :type i32 :val ⟨bytes_get :buf rle :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⟨let :name count :type i32 :val ⟨+ ⟨& tag 0x7f⟩ 1⟩⟩
+    ⟨if :cond ⟨≠ ⟨& tag 0x80⟩ 0⟩ :then ⦃
+      ⟨when :cond ⟨> ⟨+ i 3⟩ n⟩ :then ⦃
+        ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_TRUNCATED⟧⟩⟩
+      ⦄⟩
+      ⟨when :cond ⟨> ⟨+ decoded_pixels count⟩ expected_pixels⟩ :then ⦃
+        ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_PIXEL_MISMATCH⟧⟩⟩
+      ⦄⟩
+      ⟨let :name r :type i32 :val ⟨bytes_get :buf rle :idx i⟩⟩
+      ⟨let :name g :type i32 :val ⟨bytes_get :buf rle :idx ⟨+ i 1⟩⟩⟩
+      ⟨let :name b :type i32 :val ⟨bytes_get :buf rle :idx ⟨+ i 2⟩⟩⟩
+      ⟨let :name k :type i32 :val 0⟩
+      ⟨while :cond ⟨< k count⟩ :body ⦃
+        ⟨vec_push :vec out :val r⟩
+        ⟨vec_push :vec out :val g⟩
+        ⟨vec_push :vec out :val b⟩
+        ⟨≔ :var k :val ⟨+ k 1⟩⟩
+      ⦄⟩
+      ⟨≔ :var i :val ⟨+ i 3⟩⟩
+      ⟨≔ :var decoded_pixels :val ⟨+ decoded_pixels count⟩⟩
+    ⦄ :else ⦃
+      ⟨let :name byte_len :type i32 :val ⟨* count 3⟩⟩
+      ⟨when :cond ⟨> ⟨+ i byte_len⟩ n⟩ :then ⦃
+        ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_TRUNCATED⟧⟩⟩
+      ⦄⟩
+      ⟨when :cond ⟨> ⟨+ decoded_pixels count⟩ expected_pixels⟩ :then ⦃
+        ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_PIXEL_MISMATCH⟧⟩⟩
+      ⦄⟩
+      ⟨let :name end_i :type i32 :val ⟨+ i byte_len⟩⟩
+      ⟨while :cond ⟨< i end_i⟩ :body ⦃
+        ⟨vec_push :vec out :val ⟨bytes_get :buf rle :idx i⟩⟩
+        ⟨≔ :var i :val ⟨+ i 1⟩⟩
+      ⦄⟩
+      ⟨≔ :var decoded_pixels :val ⟨+ decoded_pixels count⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨when :cond ⟨≠ decoded_pixels expected_pixels⟩ :then ⦃
+    ⟨return :val ⟨new :type RleDecodeRes :fields ⟦:ok false :pixels b"" :width width :height height :err_code RLE_ERR_PIXEL_MISMATCH⟧⟩⟩
+  ⦄⟩
+  ⟨new :type RleDecodeRes :fields ⟦:ok true :pixels ⟨vec_to_bytes :vec out⟩ :width width :height height :err_code RLE_OK⟧⟩
+⦄⟩
+
+; Adler-32 deterministic checksum (RFC 1950), overflow-safe on i32.
+⟨fn :name adler32 :params ⟦(buf Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf buf⟩⟩
+  ⟨let :name s1 :type i32 :val 1⟩
+  ⟨let :name s2 :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨≔ :var s1 :val ⟨% ⟨+ s1 ⟨bytes_get :buf buf :idx i⟩⟩ ADLER_MOD⟩⟩
+    ⟨≔ :var s2 :val ⟨% ⟨+ s2 s1⟩ ADLER_MOD⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨| ⟨<< s2 16⟩ s1⟩
+⦄⟩
+
+; Serialize 256x256 RGB pixel buffer as binary PPM P6 ("P6\n256 256\n255\n" + pixels).
+⟨fn :name serialize_ppm_p6 :params ⟦(pixels Bytes)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name hdr :type Bytes :val b"P6\n256 256\n255\n"⟩
+  ⟨let :name hlen :type i32 :val ⟨bytes_len :buf hdr⟩⟩
+  ⟨let :name plen :type i32 :val ⟨bytes_len :buf pixels⟩⟩
+  ⟨let :name out :type Bytes :val ⟨bytes_new :len ⟨+ hlen plen⟩⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i hlen⟩ :body ⦃
+    ⟨bytes_set :buf out :idx i :val ⟨bytes_get :buf hdr :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name j :type i32 :val 0⟩
+  ⟨while :cond ⟨< j plen⟩ :body ⦃
+    ⟨bytes_set :buf out :idx ⟨+ hlen j⟩ :val ⟨bytes_get :buf pixels :idx j⟩⟩
+    ⟨≔ :var j :val ⟨+ j 1⟩⟩
+  ⦄⟩
+  out
+⦄⟩
+
+; ---- Tests ----
+
+⟨test :name test_render_len_and_sample_pixels :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name img :type Bytes :val ⟨call :fn render_image :args ⟦⟧⟩⟩
+    ⟨when :cond ⟨≠ ⟨bytes_len :buf img⟩ PIXEL_BYTES⟩ :then ⟨return :val false⟩⟩
+    ; (x=0, y=0) -> R=0, G=0, B=0
+    ⟨when :cond ⟨∨ ⟨≠ ⟨bytes_get :buf img :idx 0⟩ 0⟩ ⟨≠ ⟨bytes_get :buf img :idx 1⟩ 0⟩ ⟨≠ ⟨bytes_get :buf img :idx 2⟩ 0⟩⟩ :then ⟨return :val false⟩⟩
+    ; (x=32, y=16): (32>>4)*17=34, (16>>4)*17=17, ((32>>3)*13 + (16>>3)*29)%256 = (52+58)%256 = 110
+    ⟨let :name off1 :type i32 :val ⟨* ⟨+ ⟨* 16 IMG_W⟩ 32⟩ 3⟩⟩
+    ⟨when :cond ⟨∨ ⟨≠ ⟨bytes_get :buf img :idx off1⟩ 34⟩ ⟨≠ ⟨bytes_get :buf img :idx ⟨+ off1 1⟩⟩ 17⟩ ⟨≠ ⟨bytes_get :buf img :idx ⟨+ off1 2⟩⟩ 110⟩⟩ :then ⟨return :val false⟩⟩
+    ; (x=255, y=255): (255>>4)*17=255, (255>>4)*17=255, (31*13 + 31*29)%256 = 1302%256 = 22
+    ⟨let :name off2 :type i32 :val ⟨* ⟨+ ⟨* 255 IMG_W⟩ 255⟩ 3⟩⟩
+    ⟨∧ ⟨≡ ⟨bytes_get :buf img :idx off2⟩ 255⟩ ⟨≡ ⟨bytes_get :buf img :idx ⟨+ off2 1⟩⟩ 255⟩ ⟨≡ ⟨bytes_get :buf img :idx ⟨+ off2 2⟩⟩ 22⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle_roundtrip_full_image :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name img :type Bytes :val ⟨call :fn render_image :args ⟦⟧⟩⟩
+    ⟨let :name rle :type Bytes :val ⟨call :fn rle_encode_rgb :args ⟦:src img :width IMG_W :height IMG_H⟧⟩⟩
+    ⟨when :cond ⟨≤ ⟨bytes_len :buf rle⟩ 8⟩ :then ⟨return :val false⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn bytes_starts_with :args ⟦:src rle :offset 0 :prefix b"RLE2"⟧⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name res :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle rle⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name dec :type Bytes :val ⟨get :val res :field pixels⟩⟩
+    ⟨let :name c1 :type i32 :val ⟨call :fn adler32 :args ⟦:buf img⟧⟩⟩
+    ⟨let :name c2 :type i32 :val ⟨call :fn adler32 :args ⟦:buf dec⟧⟩⟩
+    ⟨∧ ⟨≡ ⟨get :val res :field err_code⟩ RLE_OK⟩ ⟨≡ ⟨get :val res :field width⟩ IMG_W⟩ ⟨≡ ⟨get :val res :field height⟩ IMG_H⟩ ⟨≡ ⟨bytes_len :buf dec⟩ PIXEL_BYTES⟩ ⟨≡ c1 c2⟩ ⟨call :fn bytes_eq :args ⟦:a img :b dec⟧⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle_compression_effective :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name img :type Bytes :val ⟨call :fn render_image :args ⟦⟧⟩⟩
+    ⟨let :name rle :type Bytes :val ⟨call :fn rle_encode_rgb :args ⟦:src img :width IMG_W :height IMG_H⟧⟩⟩
+    ⟨∧ ⟨> ⟨bytes_len :buf rle⟩ 0⟩ ⟨< ⟨bytes_len :buf rle⟩ PIXEL_BYTES⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle_small_custom_pattern :body ⦃
+  ⟨with_arena :body ⦃
+    ; 6 pixels (6x1): AAA B CC -> repeat(3), literal(1), repeat(2) = 8 + 4 + 4 + 4 = 20 bytes
+    ⟨let :name pat :type Bytes :val b"\x01\x02\x03\x01\x02\x03\x01\x02\x03\xff\x00\x80\x10\x20\x30\x10\x20\x30"⟩
+    ⟨let :name rle :type Bytes :val ⟨call :fn rle_encode_rgb :args ⟦:src pat :width 6 :height 1⟧⟩⟩
+    ⟨when :cond ⟨≠ ⟨bytes_len :buf rle⟩ 20⟩ :then ⟨return :val false⟩⟩
+    ⟨when :cond ⟨∨ ⟨≠ ⟨bytes_get :buf rle :idx 8⟩ 0x82⟩ ⟨≠ ⟨bytes_get :buf rle :idx 12⟩ 0x00⟩ ⟨≠ ⟨bytes_get :buf rle :idx 16⟩ 0x81⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name res :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle rle⟧⟩⟩
+    ⟨∧ ⟨get :val res :field ok⟩ ⟨≡ ⟨get :val res :field err_code⟩ RLE_OK⟩ ⟨call :fn bytes_eq :args ⟦:a pat :b ⟨get :val res :field pixels⟩⟧⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_ppm_p6_header_and_len :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name img :type Bytes :val ⟨call :fn render_image :args ⟦⟧⟩⟩
+    ⟨let :name ppm :type Bytes :val ⟨call :fn serialize_ppm_p6 :args ⟦:pixels img⟧⟩⟩
+    ⟨let :name hdr :type Bytes :val b"P6\n256 256\n255\n"⟩
+    ⟨∧ ⟨≡ ⟨bytes_len :buf hdr⟩ PPM_HEADER_LEN⟩ ⟨≡ ⟨bytes_len :buf ppm⟩ PPM_TOTAL_LEN⟩ ⟨call :fn bytes_starts_with :args ⟦:src ppm :offset 0 :prefix hdr⟧⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_adler32_known_vector :body ⦃
+  ; RFC 1950 standard test vector: adler32("Wikipedia") == 0x11e60398
+  ⟨call :fn adler32 :args ⟦:buf b"Wikipedia"⟧⟩
+⦄ :expect 0x11e60398⟩
+
+⟨const :name RLE_OK :type i32 :val 0⟩
+
+⟨const :name RLE_ERR_HEADER :type i32 :val 1⟩
+
+⟨const :name RLE_ERR_TRUNCATED :type i32 :val 2⟩
+
+⟨const :name RLE_ERR_PIXEL_MISMATCH :type i32 :val 3⟩
+
+⟨const :name RLE_ERR_TRAILING :type i32 :val 4⟩
+
+⟨struct :name RleDecodeRes :fields ⟦(ok bool) (pixels Bytes) (width i32) (height i32) (err_code i32)⟧⟩
+
+⟨fn :name pixels_eq_at :params ⟦(src Bytes) (a i32) (b i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∧ ⟨≡ ⟨bytes_get :buf src :idx a⟩ ⟨bytes_get :buf src :idx b⟩⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨+ a 1⟩⟩ ⟨bytes_get :buf src :idx ⟨+ b 1⟩⟩⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨+ a 2⟩⟩ ⟨bytes_get :buf src :idx ⟨+ b 2⟩⟩⟩⟩
+⦄⟩
+
+⟨test :name test_rle2_literal_alternating :body ⦃
+  ⟨with_arena :body ⦃
+    ; 4 alternating pixels (4x1): 8-byte header + 1 tag byte (0x03) + 12 bytes = 21 bytes
+    ⟨let :name pat :type Bytes :val b"\xaa\x00\x00\x00\xbb\x00\xaa\x00\x00\x00\xbb\x00"⟩
+    ⟨let :name rle :type Bytes :val ⟨call :fn rle_encode_rgb :args ⟦:src pat :width 4 :height 1⟧⟩⟩
+    ⟨when :cond ⟨≠ ⟨bytes_len :buf rle⟩ 21⟩ :then ⟨return :val false⟩⟩
+    ⟨when :cond ⟨≠ ⟨bytes_get :buf rle :idx 8⟩ 3⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name res :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle rle⟧⟩⟩
+    ⟨∧ ⟨get :val res :field ok⟩ ⟨≡ ⟨get :val res :field width⟩ 4⟩ ⟨≡ ⟨get :val res :field height⟩ 1⟩ ⟨call :fn bytes_eq :args ⟦:a pat :b ⟨get :val res :field pixels⟩⟧⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle2_long_run_split_128 :body ⦃
+  ⟨with_arena :body ⦃
+    ; 140 identical pixels (140x1): 8-byte header + [0xff,7,8,9] (128) + [0x8b,7,8,9] (12) = 16 bytes
+    ⟨let :name npix :type i32 :val 140⟩
+    ⟨let :name src :type Bytes :val ⟨bytes_new :len ⟨* npix 3⟩⟩⟩
+    ⟨let :name i :type i32 :val 0⟩
+    ⟨while :cond ⟨< i npix⟩ :body ⦃
+      ⟨let :name off :type i32 :val ⟨* i 3⟩⟩
+      ⟨bytes_set :buf src :idx off :val 7⟩
+      ⟨bytes_set :buf src :idx ⟨+ off 1⟩ :val 8⟩
+      ⟨bytes_set :buf src :idx ⟨+ off 2⟩ :val 9⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+    ⟨let :name rle :type Bytes :val ⟨call :fn rle_encode_rgb :args ⟦:src src :width npix :height 1⟧⟩⟩
+    ⟨when :cond ⟨≠ ⟨bytes_len :buf rle⟩ 16⟩ :then ⟨return :val false⟩⟩
+    ⟨when :cond ⟨∨ ⟨≠ ⟨bytes_get :buf rle :idx 8⟩ 0xff⟩ ⟨≠ ⟨bytes_get :buf rle :idx 12⟩ 0x8b⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name res :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle rle⟧⟩⟩
+    ⟨∧ ⟨get :val res :field ok⟩ ⟨≡ ⟨get :val res :field width⟩ 140⟩ ⟨≡ ⟨get :val res :field height⟩ 1⟩ ⟨call :fn bytes_eq :args ⟦:a src :b ⟨get :val res :field pixels⟩⟧⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle2_err_bad_magic_and_short_hdr :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name r1 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE1\x01\x00\x01\x00\x80\x00\x00\x00"⟧⟩⟩
+    ⟨let :name r2 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x01"⟧⟩⟩
+    ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩ ⟨≡ ⟨get :val r1 :field err_code⟩ RLE_ERR_HEADER⟩ ⟨¬ ⟨get :val r2 :field ok⟩⟩ ⟨≡ ⟨get :val r2 :field err_code⟩ RLE_ERR_HEADER⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle2_err_truncated_packet :body ⦃
+  ⟨with_arena :body ⦃
+    ; Repeat packet missing B byte; literal packet of 2 pixels missing bytes
+    ⟨let :name r1 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x01\x00\x01\x00\x80\x01\x02"⟧⟩⟩
+    ⟨let :name r2 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x02\x00\x01\x00\x01\x01\x02\x03"⟧⟩⟩
+    ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩ ⟨≡ ⟨get :val r1 :field err_code⟩ RLE_ERR_TRUNCATED⟩ ⟨¬ ⟨get :val r2 :field ok⟩⟩ ⟨≡ ⟨get :val r2 :field err_code⟩ RLE_ERR_TRUNCATED⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle2_err_pixel_mismatch :body ⦃
+  ⟨with_arena :body ⦃
+    ; Header says 2x1 (2 pixels) but packet encodes 1 pixel; second case encodes 3 pixels
+    ⟨let :name r1 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x02\x00\x01\x00\x80\x01\x02\x03"⟧⟩⟩
+    ⟨let :name r2 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x02\x00\x01\x00\x82\x01\x02\x03"⟧⟩⟩
+    ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩ ⟨≡ ⟨get :val r1 :field err_code⟩ RLE_ERR_PIXEL_MISMATCH⟩ ⟨¬ ⟨get :val r2 :field ok⟩⟩ ⟨≡ ⟨get :val r2 :field err_code⟩ RLE_ERR_PIXEL_MISMATCH⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
+
+⟨test :name test_rle2_err_trailing_garbage :body ⦃
+  ⟨with_arena :body ⦃
+    ; Valid 1x1 repeat packet + 1 trailing garbage byte
+    ⟨let :name r1 :type RleDecodeRes :val ⟨call :fn rle_decode_rgb :args ⟦:rle b"RLE2\x01\x00\x01\x00\x80\x01\x02\x03\x99"⟧⟩⟩
+    ⟨∧ ⟨¬ ⟨get :val r1 :field ok⟩⟩ ⟨≡ ⟨get :val r1 :field err_code⟩ RLE_ERR_TRAILING⟩⟩
+  ⦄⟩
+⦄ :expect true⟩
