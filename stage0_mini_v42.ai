@@ -1,0 +1,1419 @@
+⟨import :path b"std_bytes.ai"⟩
+
+⟨import :path b"std_num.ai"⟩
+
+⟨import :path b"std_wasm.ai"⟩
+
+⟨const :name ERR_OK :type i32 :val 0⟩
+
+⟨const :name ERR_SYNTAX :type i32 :val 1⟩
+
+⟨const :name ERR_UNKNOWN_VAR :type i32 :val 2⟩
+
+⟨const :name ERR_DUP_BINDING :type i32 :val 3⟩
+
+⟨const :name ERR_ARITY :type i32 :val 4⟩
+
+⟨const :name ERR_BAD_TYPE :type i32 :val 5⟩
+
+⟨const :name ERR_BAD_OP :type i32 :val 6⟩
+
+⟨const :name ERR_EOF :type i32 :val 7⟩
+
+⟨const :name ERR_INT_PARSE :type i32 :val 8⟩
+
+⟨const :name ERR_TYPE_MISMATCH :type i32 :val 9⟩
+
+⟨const :name TY_UNIT :type i32 :val 0⟩
+
+⟨const :name TY_I32 :type i32 :val 1⟩
+
+⟨const :name TY_BOT :type i32 :val 2⟩
+
+⟨struct :name LocalSlot :fields ⟦(name_start i32) (name_end i32) (idx i32) (depth i32) (ty i32)⟧⟩
+
+⟨struct :name CompilerState :fields ⟦(src Bytes) (len i32) (pos i32) (ok bool) (err_code i32) (err_pos i32) (locals List<LocalSlot>) (n_params i32) (next_local i32) (depth i32) (body ByteVec) (fn_start i32) (fn_end i32) (last_ty i32) (funcs List<FnSig>) (structs List<StructDef>) (cur_ret_ty i32)⟧⟩
+
+⟨struct :name CompileOut :fields ⟦(ok bool) (err_code i32) (err_pos i32) (wasm ByteVec)⟧⟩
+
+⟨fn :name fail_at :params ⟦(st CompilerState) (code i32) (pos i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨get :val st :field ok⟩ :then ⦃
+    ⟨set :val st :field ok :to false⟩
+    ⟨set :val st :field err_code :to code⟩
+    ⟨set :val st :field err_pos :to pos⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name fail :params ⟦(st CompilerState) (code i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn fail_at :args ⟦:st st :code code :pos ⟨get :val st :field pos⟩⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name skip_ws_c :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name np :type i32 :val ⟨call :fn skip_ws_and_comments :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩⟧⟩⟩
+  ⟨set :val st :field pos :to np⟩
+  unit
+⦄⟩
+
+⟨fn :name at_eof :params ⟦(st CompilerState)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩
+⦄⟩
+
+⟨fn :name peek_prefix :params ⟦(st CompilerState) (pfx Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨call :fn bytes_starts_with :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :prefix pfx⟧⟩
+⦄⟩
+
+⟨fn :name take_prefix :params ⟦(st CompilerState) (pfx Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_prefix :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :prefix pfx⟧⟩⟩
+  ⟨if :cond ⟨≥ next 0⟩ :then ⦃
+    ⟨set :val st :field pos :to next⟩
+    true
+  ⦄ :else false⟩
+⦄⟩
+
+⟨fn :name expect_prefix :params ⟦(st CompilerState) (pfx Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨if :cond ⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩
+    ⟨return :val false⟩
+  ⦄ :else unit⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_prefix :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :prefix pfx⟧⟩⟩
+  ⟨if :cond ⟨≥ next 0⟩ :then ⦃
+    ⟨set :val st :field pos :to next⟩
+    true
+  ⦄ :else ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    false
+  ⦄⟩
+⦄⟩
+
+⟨fn :name expect_label :params ⟦(st CompilerState) (lbl Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_ident_keyword :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :kw lbl⟧⟩⟩
+  ⟨if :cond ⟨≥ next 0⟩ :then ⦃
+    ⟨set :val st :field pos :to next⟩
+    true
+  ⦄ :else ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    false
+  ⦄⟩
+⦄⟩
+
+⟨fn :name take_ident_kw :params ⟦(st CompilerState) (kw Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_ident_keyword :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :kw kw⟧⟩⟩
+  ⟨if :cond ⟨≥ next 0⟩ :then ⦃
+    ⟨set :val st :field pos :to next⟩
+    true
+  ⦄ :else false⟩
+⦄⟩
+
+⟨fn :name peek_ident_kw :params ⟦(st CompilerState) (kw Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_ident_keyword :args ⟦:src ⟨get :val st :field src⟩ :offset ⟨get :val st :field pos⟩ :kw kw⟧⟩⟩
+  ⟨≥ next 0⟩
+⦄⟩
+
+⟨fn :name take_op_prefix :params ⟦(st CompilerState) (op Bytes)⟧ :ret bool :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name pos :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name next :type i32 :val ⟨call :fn skip_prefix :args ⟦:src src :offset pos :prefix op⟧⟩⟩
+  ⟨if :cond ⟨< next 0⟩ :then ⟨return :val false⟩ :else unit⟩
+  ⟨if :cond ⟨∧ ⟨< next ⟨get :val st :field len⟩⟩ ⟨call :fn is_ident_cont :args ⟦:ch ⟨bytes_get :buf src :idx next⟩⟧⟩⟩ :then false :else ⦃
+    ⟨set :val st :field pos :to next⟩
+    true
+  ⦄⟩
+⦄⟩
+
+⟨fn :name scan_ident_span :params ⟦(st CompilerState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name start :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name end :type i32 :val ⟨call :fn scan_ident_end :args ⟦:src ⟨get :val st :field src⟩ :offset start⟧⟩⟩
+  ⟨if :cond ⟨≡ end start⟩ :then ⦃
+    ⟨if :cond ⟨≥ start ⟨get :val st :field len⟩⟩ :then ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩ :else ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩⟩
+    ⟨return :val -1⟩
+  ⦄ :else unit⟩
+  ⟨set :val st :field pos :to end⟩
+  start
+⦄⟩
+
+⟨fn :name spans_eq :params ⟦(src Bytes) (s1 i32) (e1 i32) (s2 i32) (e2 i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name l1 :type i32 :val ⟨- e1 s1⟩⟩
+  ⟨if :cond ⟨≠ l1 ⟨- e2 s2⟩⟩ :then ⟨return :val false⟩ :else unit⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i l1⟩ :body ⦃
+    ⟨if :cond ⟨≠ ⟨bytes_get :buf src :idx ⟨+ s1 i⟩⟩ ⟨bytes_get :buf src :idx ⟨+ s2 i⟩⟩⟩ :then ⟨return :val false⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name find_local :params ⟦(st CompilerState) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name locals :type List<LocalSlot> :val ⟨get :val st :field locals⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list locals⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name slot :type LocalSlot :val ⟨list_get :list locals :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val slot :field name_start⟩ :e2 ⟨get :val slot :field name_end⟩⟧⟩ :then ⟨return :val ⟨get :val slot :field idx⟩⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name has_local_in_scope :params ⟦(st CompilerState) (ns i32) (ne i32) (scope_depth i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name locals :type List<LocalSlot> :val ⟨get :val st :field locals⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list locals⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name slot :type LocalSlot :val ⟨list_get :list locals :idx i⟩⟩
+    ⟨if :cond ⟨< ⟨get :val slot :field depth⟩ scope_depth⟩ :then ⟨return :val false⟩ :else unit⟩
+    ⟨if :cond ⟨∧ ⟨≡ ⟨get :val slot :field depth⟩ scope_depth⟩ ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val slot :field name_start⟩ :e2 ⟨get :val slot :field name_end⟩⟧⟩⟩ :then ⟨return :val true⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨fn :name add_local :params ⟦(st CompilerState) (ns i32) (ne i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨call :fn add_local_ty :args ⟦:st st :ns ns :ne ne :ty TY_I32⟧⟩
+⦄⟩
+
+⟨fn :name pop_locals_to :params ⟦(st CompilerState) (saved_len i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name locals :type List<LocalSlot> :val ⟨get :val st :field locals⟩⟩
+  ⟨while :cond ⟨> ⟨list_len :list locals⟩ saved_len⟩ :body ⦃
+    ⟨let :name _unused :type LocalSlot :val ⟨list_pop :list locals⟩⟩
+    unit
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_op :params ⟦(st CompilerState) (op i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨vec_push :vec ⟨get :val st :field body⟩ :val op⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_u32 :params ⟦(st CompilerState) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn emit_uleb128 :args ⟦:out ⟨get :val st :field body⟩ :val val⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_i32_const :params ⟦(st CompilerState) (val i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨vec_push :vec out :val WASM_OP_I32_CONST⟩
+  ⟨call :fn emit_sleb128 :args ⟦:out out :val val⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_local_get :params ⟦(st CompilerState) (idx i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨vec_push :vec out :val WASM_OP_LOCAL_GET⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val idx⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_local_set :params ⟦(st CompilerState) (idx i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨vec_push :vec out :val WASM_OP_LOCAL_SET⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val idx⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name is_i32_like :params ⟦(ty i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨≡ ty TY_I32⟩ ⟨≡ ty TY_BOT⟩⟩
+⦄⟩
+
+⟨fn :name compile_binop :params ⟦(st CompilerState) (opcode i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ; Expect first operand
+  ⟨if :cond ⟨call :fn peek_prefix :args ⟦:st st :pfx b"⟩"⟧⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_ARITY⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn is_i32_like :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ; Expect second operand
+  ⟨if :cond ⟨call :fn peek_prefix :args ⟦:st st :pfx b"⟩"⟧⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_ARITY⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn is_i32_like :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ; Reject extra operands
+  ⟨if :cond ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⦃
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨if :cond ⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ :then ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩ :else ⟨call :fn fail :args ⟦:st st :code ERR_ARITY⟧⟩⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn emit_op :args ⟦:st st :op opcode⟧⟩
+  ⟨set :val st :field last_ty :to TY_I32⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_let :params ⟦(st CompilerState) (allow_let bool)⟧ :ret Unit :effects mem :body ⦃
+  ⟨if :cond ⟨¬ allow_let⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":name"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name ns :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< ns 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name ne :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":type"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name decl_ty :type i32 :val ⟨call :fn parse_val_type :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< decl_ty 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":val"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected decl_ty :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name idx :type i32 :val ⟨call :fn add_local_ty :args ⟦:st st :ns ns :ne ne :ty decl_ty⟧⟩⟩
+  ⟨when :cond ⟨< idx 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_local_set :args ⟦:st st :idx idx⟧⟩
+  ⟨set :val st :field last_ty :to TY_UNIT⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_assign :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":var"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name ns :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< ns 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name ne :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name idx :type i32 :val ⟨call :fn find_local :args ⟦:st st :ns ns :ne ne⟧⟩⟩
+  ⟨if :cond ⟨< idx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_VAR :pos ns⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name vty :type i32 :val ⟨call :fn find_local_ty :args ⟦:st st :ns ns :ne ne⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":val"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected vty :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_local_set :args ⟦:st st :idx idx⟧⟩
+  ⟨set :val st :field last_ty :to TY_UNIT⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_return :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":val"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected ⟨get :val st :field cur_ret_ty⟩ :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_RETURN⟧⟩
+  ⟨set :val st :field last_ty :to TY_BOT⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_if :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":cond"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn is_i32_like :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":then"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name outer_body :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨let :name then_buf :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨let :name else_buf :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨set :val st :field body :to then_buf⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨let :name then_ty :type i32 :val ⟨get :val st :field last_ty⟩⟩
+  ⟨set :val st :field body :to outer_body⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":else"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨set :val st :field body :to else_buf⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨let :name else_ty :type i32 :val ⟨get :val st :field last_ty⟩⟩
+  ⟨set :val st :field body :to outer_body⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name res_ty :type i32 :val TY_UNIT⟩
+  ⟨cond :cases ⟦
+    (⟨∧ ⟨≡ then_ty TY_BOT⟩ ⟨≡ else_ty TY_BOT⟩⟩ ⟨≔ :var res_ty :val TY_BOT⟩)
+    (⟨∧ ⟨call :fn is_i32_like :args ⟦:ty then_ty⟧⟩ ⟨call :fn is_i32_like :args ⟦:ty else_ty⟧⟩⟩ ⟨≔ :var res_ty :val TY_I32⟩)
+    (⟨∧ ⟨∨ ⟨≡ then_ty TY_UNIT⟩ ⟨≡ then_ty TY_BOT⟩⟩ ⟨∨ ⟨≡ else_ty TY_UNIT⟩ ⟨≡ else_ty TY_BOT⟩⟩⟩ ⟨≔ :var res_ty :val TY_UNIT⟩)
+    (⟨∧ ⟨≥ then_ty TY_STRUCT_BASE⟩ ⟨∨ ⟨≡ else_ty then_ty⟩ ⟨≡ else_ty TY_BOT⟩⟩⟩ ⟨≔ :var res_ty :val then_ty⟩)
+    (⟨∧ ⟨≥ else_ty TY_STRUCT_BASE⟩ ⟨≡ then_ty TY_BOT⟩⟩ ⟨≔ :var res_ty :val else_ty⟩)
+  ⟧ :else ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄⟩
+  ⟨vec_push :vec outer_body :val WASM_OP_IF⟩
+  ⟨if :cond ⟨≡ res_ty TY_UNIT⟩ :then ⟨vec_push :vec outer_body :val WASM_TYPE_VOID⟩ :else ⟨vec_push :vec outer_body :val WASM_VAL_I32⟩⟩
+  ⟨call :fn vec_append_vec :args ⟦:out outer_body :src then_buf⟧⟩
+  ⟨vec_push :vec outer_body :val WASM_OP_ELSE⟩
+  ⟨call :fn vec_append_vec :args ⟦:out outer_body :src else_buf⟧⟩
+  ⟨vec_push :vec outer_body :val WASM_OP_END⟩
+  ⟨set :val st :field last_ty :to res_ty⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_while :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":cond"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_BLOCK⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_TYPE_VOID⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_LOOP⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_TYPE_VOID⟧⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn is_i32_like :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_I32_EQZ⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_BR_IF⟧⟩
+  ⟨call :fn emit_u32 :args ⟦:st st :val 1⟧⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":body"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn peek_prefix :args ⟦:st st :pfx b"⦃"⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn compile_block :args ⟦:st st :inc_depth true⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨call :fn is_drop_ty :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩ :then ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_DROP⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_BR⟧⟩
+  ⟨call :fn emit_u32 :args ⟦:st st :val 0⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_END⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_END⟧⟩
+  ⟨set :val st :field last_ty :to TY_UNIT⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_angle :params ⟦(st CompilerState) (allow_let bool)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨cond :cases ⟦
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"+"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_ADD⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"-"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_SUB⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"*"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_MUL⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"/"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_DIV_S⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"<"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_LT_S⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b">"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_GT_S⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"≡"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_EQ⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"≠"⟧⟩ ⟨call :fn compile_binop :args ⟦:st st :opcode WASM_OP_I32_NE⟧⟩)
+    (⟨call :fn take_op_prefix :args ⟦:st st :op b"≔"⟧⟩ ⟨call :fn compile_assign :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"let"⟧⟩ ⟨call :fn compile_let :args ⟦:st st :allow_let allow_let⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"if"⟧⟩ ⟨call :fn compile_if :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"while"⟧⟩ ⟨call :fn compile_while :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"return"⟧⟩ ⟨call :fn compile_return :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"call"⟧⟩ ⟨call :fn compile_call :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"new"⟧⟩ ⟨call :fn compile_new :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"get"⟧⟩ ⟨call :fn compile_get :args ⟦:st st⟧⟩)
+    (⟨call :fn take_ident_kw :args ⟦:st st :kw b"set"⟧⟩ ⟨call :fn compile_set :args ⟦:st st⟧⟩)
+  ⟧ :else ⦃
+    ⟨if :cond ⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ :then ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩ :else ⟨call :fn fail :args ⟦:st st :code ERR_BAD_OP⟧⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_block :params ⟦(st CompilerState) (inc_depth bool)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⦃"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name saved_len :type i32 :val ⟨list_len :list ⟨get :val st :field locals⟩⟩⟩
+  ⟨when :cond inc_depth :then ⟨set :val st :field depth :to ⟨+ ⟨get :val st :field depth⟩ 1⟩⟩⟩
+  ⟨let :name last_ty :type i32 :val TY_UNIT⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ done⟩⟩ :body ⦃
+    ⟨if :cond ⟨call :fn take_prefix :args ⟦:st st :pfx b"⦄"⟧⟩ :then ⦃
+      ⟨≔ :var done :val true⟩
+    ⦄ :else ⦃
+      ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+      ⟨if :cond ⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ :then ⦃
+        ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩
+      ⦄ :else ⦃
+        ⟨call :fn compile_item :args ⟦:st st :allow_let true⟧⟩
+        ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+        ⟨let :name item_ty :type i32 :val ⟨get :val st :field last_ty⟩⟩
+        ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+        ⟨if :cond ⟨call :fn peek_prefix :args ⟦:st st :pfx b"⦄"⟧⟩ :then ⦃
+          ⟨≔ :var last_ty :val item_ty⟩
+        ⦄ :else ⦃
+          ⟨when :cond ⟨call :fn is_drop_ty :args ⟦:ty item_ty⟧⟩ :then ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_DROP⟧⟩⟩
+          ⟨≔ :var last_ty :val item_ty⟩
+        ⦄⟩
+      ⦄⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨when :cond inc_depth :then ⟨set :val st :field depth :to ⟨- ⟨get :val st :field depth⟩ 1⟩⟩⟩
+  ⟨call :fn pop_locals_to :args ⟦:st st :saved_len saved_len⟧⟩
+  ⟨set :val st :field last_ty :to last_ty⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_item :params ⟦(st CompilerState) (allow_let bool)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name pos :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨if :cond ⟨≥ pos ⟨get :val st :field len⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨if :cond ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟨"⟧⟩ :then ⦃
+    ⟨call :fn compile_angle :args ⟦:st st :allow_let allow_let⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨if :cond ⟨call :fn peek_prefix :args ⟦:st st :pfx b"⦃"⟧⟩ :then ⦃
+    ⟨call :fn compile_block :args ⟦:st st :inc_depth true⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx pos⟩⟩
+  ⟨if :cond ⟨∨ ⟨call :fn is_digit :args ⟦:ch ch⟧⟩ ⟨≡ ch '-'⟩⟩ :then ⦃
+    ⟨let :name pr :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src src :offset pos⟧⟩⟩
+    ⟨if :cond ⟨¬ ⟨get :val pr :field ok⟩⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_INT_PARSE :pos pos⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name next :type i32 :val ⟨get :val pr :field next⟩⟩
+    ⟨if :cond ⟨∧ ⟨< next ⟨get :val st :field len⟩⟩ ⟨call :fn is_ident_cont :args ⟦:ch ⟨bytes_get :buf src :idx next⟩⟧⟩⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_INT_PARSE :pos pos⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨set :val st :field pos :to next⟩
+    ⟨call :fn emit_i32_const :args ⟦:st st :val ⟨get :val pr :field val⟩⟧⟩
+    ⟨set :val st :field last_ty :to TY_I32⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name end :type i32 :val ⟨call :fn scan_ident_end :args ⟦:src src :offset pos⟧⟩⟩
+  ⟨if :cond ⟨> end pos⟩ :then ⦃
+    ⟨if :cond ⟨call :fn bytes_eq_range :args ⟦:src src :start pos :end end :target b"unit"⟧⟩ :then ⦃
+      ⟨set :val st :field pos :to end⟩
+      ⟨set :val st :field last_ty :to TY_UNIT⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name idx :type i32 :val ⟨call :fn find_local :args ⟦:st st :ns pos :ne end⟧⟩⟩
+    ⟨if :cond ⟨< idx 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_VAR :pos pos⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name vty :type i32 :val ⟨call :fn find_local_ty :args ⟦:st st :ns pos :ne end⟧⟩⟩
+    ⟨set :val st :field pos :to end⟩
+    ⟨call :fn emit_local_get :args ⟦:st st :idx idx⟧⟩
+    ⟨set :val st :field last_ty :to vty⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name parse_params :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟦"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟧"⟧⟩⟩⟩ :body ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"("⟧⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name ns :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< ns 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name ne :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨if :cond ⟨¬ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"i32"⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_BAD_TYPE⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b")"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name idx :type i32 :val ⟨call :fn add_local :args ⟦:st st :ns ns :ne ne⟧⟩⟩
+    ⟨when :cond ⟨< idx 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨set :val st :field n_params :to ⟨+ ⟨get :val st :field n_params⟩ 1⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_subset :params ⟦(src Bytes)⟧ :ret CompileOut :effects mem :body ⦃
+  ⟨let :name empty_vec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨let :name st :type CompilerState :val ⟨new :type CompilerState :fields ⟦:src src :len ⟨bytes_len :buf src⟩ :pos 0 :ok true :err_code ERR_OK :err_pos 0 :locals ⟨list_new :elem LocalSlot :cap 16⟩ :n_params 0 :next_local 0 :depth 0 :body ⟨vec_new :cap 64⟩ :fn_start 0 :fn_end 0 :last_ty TY_UNIT :funcs ⟨list_new :elem FnSig :cap 8⟩ :structs ⟨list_new :elem StructDef :cap 4⟩ :cur_ret_ty TY_I32⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟨"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"fn"⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":name"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨let :name fn_s :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< fn_s 0⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨let :name fn_e :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨set :val st :field fn_start :to fn_s⟩
+  ⟨set :val st :field fn_end :to fn_e⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":params"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨call :fn parse_params :args ⟦:st st⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":ret"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"i32"⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_BAD_TYPE⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":effects"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"pure"⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_BAD_TYPE⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":body"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨call :fn compile_block :args ⟦:st st :inc_depth false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn at_eof :args ⟦:st st⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ⟨if :cond ⟨¬ ⟨call :fn is_i32_like :args ⟦:ty ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ⟨let :name fn_name :type Bytes :val ⟨call :fn bytes_slice_copy :args ⟦:src src :start fn_s :end fn_e⟧⟩⟩
+  ⟨let :name n_params :type i32 :val ⟨get :val st :field n_params⟩⟩
+  ⟨let :name n_locals :type i32 :val ⟨- ⟨get :val st :field next_local⟩ n_params⟩⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 128⟩⟩
+  ⟨call :fn emit_single_func_wasm :args ⟦:out out :name fn_name :n_params n_params :n_i32_locals n_locals :body ⟨get :val st :field body⟩⟧⟩
+  ⟨new :type CompileOut :fields ⟦:ok true :err_code ERR_OK :err_pos 0 :wasm out⟧⟩
+⦄⟩
+
+⟨fn :name compile_subset_to_wasm :params ⟦(src Bytes)⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src src⟧⟩⟩
+  ⟨get :val res :field wasm⟩
+⦄⟩
+
+⟨fn :name vec_contains :params ⟦(v ByteVec) (needle Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name nlen :type i32 :val ⟨bytes_len :buf needle⟩⟩
+  ⟨let :name vlen :type i32 :val ⟨vec_len :vec v⟩⟩
+  ⟨if :cond ⟨> nlen vlen⟩ :then ⟨return :val false⟩ :else unit⟩
+  ⟨let :name limit :type i32 :val ⟨- vlen nlen⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨≤ i limit⟩ :body ⦃
+    ⟨if :cond ⟨call :fn vec_starts_with_at :args ⟦:v v :offset i :prefix needle⟧⟩ :then ⟨return :val true⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨test :name wasm_header_and_export_add :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name add :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a b⟩ ⦄⟩"⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val res :field wasm⟩⟩
+  ⟨∧ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x03add\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name compile_arith_negative_and_comments :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"; arithmetic test\n⟨fn :name calc :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃ ⟨/ ⟨* ⟨- x -3⟩ y⟩ 2⟩ ⦄⟩"⟧⟩⟩
+  ⟨∧ ⟨get :val res :field ok⟩ ⟨call :fn vec_contains :args ⟦:v ⟨get :val res :field wasm⟩ :needle b"\x04calc\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name compile_if_max_and_abs :body ⦃
+  ⟨let :name r1 :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name max :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨if :cond ⟨> a b⟩ :then a :else b⟩ ⦄⟩"⟧⟩⟩
+  ⟨let :name r2 :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name abs :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨if :cond ⟨< x 0⟩ :then ⟨- 0 x⟩ :else x⟩ ⦄⟩"⟧⟩⟩
+  ⟨∧ ⟨get :val r1 :field ok⟩ ⟨get :val r2 :field ok⟩⟩
+⦄ :expect true⟩
+
+⟨test :name compile_unit_if_and_return :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name clamp0 :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨let :name y :type i32 :val x⟩ ⟨if :cond ⟨< y 0⟩ :then ⦃ ⟨≔ :var y :val 0⟩ ⦄ :else ⦃ ⟨≔ :var y :val y⟩ ⦄⟩ ⟨return :val y⟩ ⦄⟩"⟧⟩⟩
+  ⟨get :val res :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name compile_while_sum_to_n :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name sum_to_n :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃ ⟨let :name i :type i32 :val 1⟩ ⟨let :name acc :type i32 :val 0⟩ ⟨while :cond ⟨< i ⟨+ n 1⟩⟩ :body ⦃ ⟨≔ :var acc :val ⟨+ acc i⟩⟩ ⟨≔ :var i :val ⟨+ i 1⟩⟩ ⦄⟩ acc ⦄⟩"⟧⟩⟩
+  ⟨∧ ⟨get :val res :field ok⟩ ⟨call :fn vec_contains :args ⟦:v ⟨get :val res :field wasm⟩ :needle b"\x08sum_to_n\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name compile_comparisons_eq_ne :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name cmp :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨if :cond ⟨≡ a b⟩ :then 1 :else ⟨if :cond ⟨≠ a b⟩ :then 2 :else 0⟩⟩ ⦄⟩"⟧⟩⟩
+  ⟨get :val res :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name helper_compile_subset_to_wasm_nonempty :body ⦃
+  ⟨let :name w :type ByteVec :val ⟨call :fn compile_subset_to_wasm :args ⟦:src b"⟨fn :name id :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ x ⦄⟩"⟧⟩⟩
+  ⟨> ⟨vec_len :vec w⟩ 8⟩
+⦄ :expect true⟩
+
+⟨test :name err_unknown_var :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name bad :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a missing⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 2⟩
+
+⟨test :name err_dup_local_binding :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name dup :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨let :name x :type i32 :val 1⟩ ⟨let :name x :type i32 :val 2⟩ x ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 3⟩
+
+⟨test :name err_dup_param_binding :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name dup :params ⟦(a i32) (a i32)⟧ :ret i32 :effects pure :body ⦃ a ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 3⟩
+
+⟨test :name err_wrong_arity_too_few :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name bad :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 4⟩
+
+⟨test :name err_wrong_arity_too_many :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name bad :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a 1 2⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 4⟩
+
+⟨test :name err_bad_syntax :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name bad :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a 1 ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 4⟩
+
+⟨test :name err_missing_close_brace :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"⟨fn :name bad :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ a"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 7⟩
+
+⟨test :name err_bad_header_syntax :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_subset :args ⟦:src b"not a fn"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 1⟩
+
+⟨const :name ERR_UNKNOWN_FN :type i32 :val 10⟩
+
+⟨const :name ERR_DUP_FN :type i32 :val 11⟩
+
+⟨const :name ERR_BAD_CALL_ARG :type i32 :val 12⟩
+
+⟨struct :name ParamSpan :fields ⟦(name_start i32) (name_end i32) (ty i32)⟧⟩
+
+⟨struct :name FnSig :fields ⟦(name_start i32) (name_end i32) (func_idx i32) (params List<ParamSpan>) (ret_ty i32) (body_pos i32)⟧⟩
+
+⟨fn :name find_fn :params ⟦(st CompilerState) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name funcs :type List<FnSig> :val ⟨get :val st :field funcs⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list funcs⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name sig :type FnSig :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val sig :field name_start⟩ :e2 ⟨get :val sig :field name_end⟩⟧⟩ :then ⟨return :val i⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name find_param_idx :params ⟦(src Bytes) (params List<ParamSpan>) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list params⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name p :type ParamSpan :val ⟨list_get :list params :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val p :field name_start⟩ :e2 ⟨get :val p :field name_end⟩⟧⟩ :then ⟨return :val i⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name skip_block_span :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⦃"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name depth :type i32 :val 1⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨> depth 0⟩⟩ :body ⦃
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨cond :cases ⟦
+      (⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩)
+      (⟨call :fn take_prefix :args ⟦:st st :pfx b"⦃"⟧⟩ ⟨≔ :var depth :val ⟨+ depth 1⟩⟩)
+      (⟨call :fn take_prefix :args ⟦:st st :pfx b"⦄"⟧⟩ ⟨≔ :var depth :val ⟨- depth 1⟩⟩)
+    ⟧ :else ⦃
+      ⟨set :val st :field pos :to ⟨+ ⟨get :val st :field pos⟩ 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name parse_param_spans :params ⟦(st CompilerState)⟧ :ret List<ParamSpan> :effects mem :body ⦃
+  ⟨let :name params :type List<ParamSpan> :val ⟨list_new :elem ParamSpan :cap 8⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟦"⟧⟩⟩ :then ⟨return :val params⟩⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟧"⟧⟩⟩⟩ :body ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"("⟧⟩⟩ :then ⟨return :val params⟩⟩
+    ⟨let :name ns :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< ns 0⟩ :then ⟨return :val params⟩⟩
+    ⟨let :name ne :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨let :name pty :type i32 :val ⟨call :fn parse_val_type :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< pty 0⟩ :then ⟨return :val params⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b")"⟧⟩⟩ :then ⟨return :val params⟩⟩
+    ⟨if :cond ⟨≥ ⟨call :fn find_param_idx :args ⟦:src ⟨get :val st :field src⟩ :params params :ns ns :ne ne⟧⟩ 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_BINDING :pos ns⟧⟩
+      ⟨return :val params⟩
+    ⦄ :else unit⟩
+    ⟨list_push :list params :val ⟨new :type ParamSpan :fields ⟦:name_start ns :name_end ne :ty pty⟧⟩⟩
+  ⦄⟩
+  params
+⦄⟩
+
+⟨fn :name compile_call :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name call_pos :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":fn"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fn_s :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< fn_s 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fn_e :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name fidx :type i32 :val ⟨call :fn find_fn :args ⟦:st st :ns fn_s :ne fn_e⟧⟩⟩
+  ⟨if :cond ⟨< fidx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_FN :pos fn_s⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name sig :type FnSig :val ⟨list_get :list ⟨get :val st :field funcs⟩ :idx fidx⟩⟩
+  ⟨let :name params :type List<ParamSpan> :val ⟨get :val sig :field params⟩⟩
+  ⟨let :name n_params :type i32 :val ⟨list_len :list params⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":args"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟦"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name arg_bufs :type List<ByteVec> :val ⟨list_new :elem ByteVec :cap 8⟩⟩
+  ⟨let :name seen :type List<i32> :val ⟨list_new :elem i32 :cap 8⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n_params⟩ :body ⦃
+    ⟨list_push :list arg_bufs :val ⟨vec_new :cap 8⟩⟩
+    ⟨list_push :list seen :val 0⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name outer_body :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨let :name provided :type i32 :val 0⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟧"⟧⟩⟩⟩ :body ⦃
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨if :cond ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b":"⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_BAD_CALL_ARG⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name ls :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< ls 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name le :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨let :name pidx :type i32 :val ⟨call :fn find_param_idx :args ⟦:src ⟨get :val st :field src⟩ :params params :ns ls :ne le⟧⟩⟩
+    ⟨if :cond ⟨< pidx 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_BAD_CALL_ARG :pos ls⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨if :cond ⟨≠ ⟨list_get :list seen :idx pidx⟩ 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_BAD_CALL_ARG :pos ls⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨list_set :list seen :idx pidx :val 1⟩
+    ⟨let :name abuf :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+    ⟨set :val st :field body :to abuf⟩
+    ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+    ⟨set :val st :field body :to outer_body⟩
+    ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name p :type ParamSpan :val ⟨list_get :list params :idx pidx⟩⟩
+    ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected ⟨get :val p :field ty⟩ :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨list_set :list arg_bufs :idx pidx :val abuf⟩
+    ⟨≔ :var provided :val ⟨+ provided 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨≠ provided n_params⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_BAD_CALL_ARG :pos call_pos⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i n_params⟩ :body ⦃
+    ⟨call :fn vec_append_vec :args ⟦:out outer_body :src ⟨list_get :list arg_bufs :idx i⟩⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_CALL⟧⟩
+  ⟨call :fn emit_u32 :args ⟦:st st :val ⟨get :val sig :field func_idx⟩⟧⟩
+  ⟨set :val st :field last_ty :to ⟨get :val sig :field ret_ty⟩⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_multi_subset :params ⟦(src Bytes)⟧ :ret CompileOut :effects mem :body ⦃
+  ⟨let :name empty_vec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨let :name funcs :type List<FnSig> :val ⟨list_new :elem FnSig :cap 8⟩⟩
+  ⟨let :name structs :type List<StructDef> :val ⟨list_new :elem StructDef :cap 8⟩⟩
+  ⟨let :name st :type CompilerState :val ⟨new :type CompilerState :fields ⟦:src src :len ⟨bytes_len :buf src⟩ :pos 0 :ok true :err_code ERR_OK :err_pos 0 :locals ⟨list_new :elem LocalSlot :cap 16⟩ :n_params 0 :next_local 0 :depth 0 :body ⟨vec_new :cap 64⟩ :fn_start 0 :fn_end 0 :last_ty TY_UNIT :funcs funcs :structs structs :cur_ret_ty TY_I32⟧⟩⟩
+  ; Pass 1: collect all top-level struct definitions and record fn form positions
+  ⟨let :name fn_starts :type List<i32> :val ⟨list_new :elem i32 :cap 8⟩⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn at_eof :args ⟦:st st⟧⟩⟩⟩ :body ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟨"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨cond :cases ⟦
+      (⟨call :fn take_ident_kw :args ⟦:st st :kw b"struct"⟧⟩ ⦃
+        ⟨call :fn parse_struct_def :args ⟦:st st⟧⟩
+        ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+      ⦄)
+      (⟨call :fn take_ident_kw :args ⟦:st st :kw b"fn"⟧⟩ ⦃
+        ⟨list_push :list fn_starts :val ⟨get :val st :field pos⟩⟩
+        ⟨call :fn skip_angle_span :args ⟦:st st⟧⟩
+        ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+      ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ; Pass 2: parse all top-level fn headers with complete struct table
+  ⟨let :name n_fn_forms :type i32 :val ⟨list_len :list fn_starts⟩⟩
+  ⟨let :name fi :type i32 :val 0⟩
+  ⟨while :cond ⟨< fi n_fn_forms⟩ :body ⦃
+    ⟨set :val st :field pos :to ⟨list_get :list fn_starts :idx fi⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":name"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨let :name fn_s :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< fn_s 0⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨let :name fn_e :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨if :cond ⟨≥ ⟨call :fn find_fn :args ⟦:st st :ns fn_s :ne fn_e⟧⟩ 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_FN :pos fn_s⟧⟩
+      ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+    ⦄ :else unit⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":params"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨let :name params :type List<ParamSpan> :val ⟨call :fn parse_param_spans :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":ret"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨let :name ret_ty :type i32 :val ⟨call :fn parse_val_type :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< ret_ty 0⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":effects"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨if :cond ⟨¬ ⟨∨ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"pure"⟧⟩ ⟨∨ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"alloc"⟧⟩ ⟨call :fn take_ident_kw :args ⟦:st st :kw b"mem"⟧⟩⟩⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_BAD_TYPE⟧⟩
+      ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+    ⦄ :else unit⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":body"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨let :name body_pos :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨call :fn skip_block_span :args ⟦:st st⟧⟩
+    ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨let :name fidx :type i32 :val ⟨list_len :list funcs⟩⟩
+    ⟨list_push :list funcs :val ⟨new :type FnSig :fields ⟦:name_start fn_s :name_end fn_e :func_idx fidx :params params :ret_ty ret_ty :body_pos body_pos⟧⟩⟩
+    ⟨≔ :var fi :val ⟨+ fi 1⟩⟩
+  ⦄⟩
+  ⟨let :name nf :type i32 :val ⟨list_len :list funcs⟩⟩
+  ⟨if :cond ⟨≡ nf 0⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+    ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+  ⦄ :else unit⟩
+  ; Pass 3: compile each function body with full symbol tables (forward refs + recursion + structs)
+  ⟨let :name wasm_funcs :type List<WasmFunc> :val ⟨list_new :elem WasmFunc :cap 8⟩⟩
+  ⟨≔ :var fi :val 0⟩
+  ⟨while :cond ⟨< fi nf⟩ :body ⦃
+    ⟨let :name sig :type FnSig :val ⟨list_get :list funcs :idx fi⟩⟩
+    ⟨set :val st :field pos :to ⟨get :val sig :field body_pos⟩⟩
+    ⟨set :val st :field locals :to ⟨list_new :elem LocalSlot :cap 16⟩⟩
+    ⟨set :val st :field n_params :to 0⟩
+    ⟨set :val st :field next_local :to 0⟩
+    ⟨set :val st :field depth :to 0⟩
+    ⟨let :name fbody :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+    ⟨set :val st :field body :to fbody⟩
+    ⟨set :val st :field fn_start :to ⟨get :val sig :field name_start⟩⟩
+    ⟨set :val st :field fn_end :to ⟨get :val sig :field name_end⟩⟩
+    ⟨set :val st :field cur_ret_ty :to ⟨get :val sig :field ret_ty⟩⟩
+    ⟨set :val st :field last_ty :to TY_UNIT⟩
+    ⟨let :name params :type List<ParamSpan> :val ⟨get :val sig :field params⟩⟩
+    ⟨let :name np :type i32 :val ⟨list_len :list params⟩⟩
+    ⟨let :name pi :type i32 :val 0⟩
+    ⟨while :cond ⟨< pi np⟩ :body ⦃
+      ⟨let :name p :type ParamSpan :val ⟨list_get :list params :idx pi⟩⟩
+      ⟨let :name idx :type i32 :val ⟨call :fn add_local_ty :args ⟦:st st :ns ⟨get :val p :field name_start⟩ :ne ⟨get :val p :field name_end⟩ :ty ⟨get :val p :field ty⟩⟧⟩⟩
+      ⟨when :cond ⟨< idx 0⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+      ⟨set :val st :field n_params :to ⟨+ ⟨get :val st :field n_params⟩ 1⟩⟩
+      ⟨≔ :var pi :val ⟨+ pi 1⟩⟩
+    ⦄⟩
+    ⟨call :fn compile_block :args ⟦:st st :inc_depth false⟧⟩
+    ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩⟩
+    ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected ⟨get :val sig :field ret_ty⟩ :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+      ⟨return :val ⟨new :type CompileOut :fields ⟦:ok false :err_code ⟨get :val st :field err_code⟩ :err_pos ⟨get :val st :field err_pos⟩ :wasm empty_vec⟧⟩⟩
+    ⦄ :else unit⟩
+    ⟨let :name fn_name :type Bytes :val ⟨call :fn bytes_slice_copy :args ⟦:src src :start ⟨get :val sig :field name_start⟩ :end ⟨get :val sig :field name_end⟩⟧⟩⟩
+    ⟨let :name n_locals :type i32 :val ⟨- ⟨get :val st :field next_local⟩ np⟩⟩
+    ⟨list_push :list wasm_funcs :val ⟨new :type WasmFunc :fields ⟦:name fn_name :n_params np :n_i32_locals n_locals :body fbody :export true⟧⟩⟩
+    ⟨≔ :var fi :val ⟨+ fi 1⟩⟩
+  ⦄⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 256⟩⟩
+  ⟨if :cond ⟨> ⟨list_len :list structs⟩ 0⟩ :then ⟨call :fn emit_multi_func_mem_wasm :args ⟦:out out :funcs wasm_funcs⟧⟩ :else ⟨call :fn emit_multi_func_wasm :args ⟦:out out :funcs wasm_funcs⟧⟩⟩
+  ⟨new :type CompileOut :fields ⟦:ok true :err_code ERR_OK :err_pos 0 :wasm out⟧⟩
+⦄⟩
+
+⟨fn :name compile_multi_subset_to_wasm :params ⟦(src Bytes)⟧ :ret ByteVec :effects mem :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src src⟧⟩⟩
+  ⟨get :val res :field wasm⟩
+⦄⟩
+
+⟨test :name multi_two_fn_forward_ref :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name caller :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn helper :args ⟦:a x :b y⟧⟩ ⦄⟩ ⟨fn :name helper :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ ⟨* a 2⟩ b⟩ ⦄⟩"⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val res :field wasm⟩⟩
+  ⟨∧ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩ ⟨∧ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x06caller\x00\x00"⟧⟩ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x06helper\x00\x01"⟧⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name multi_two_fn_reordered_args :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name sub_pair :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨- a b⟩ ⦄⟩ ⟨fn :name flip_sub :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn sub_pair :args ⟦:b x :a y⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨get :val res :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name multi_recursive_fib :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name fib :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃ ⟨if :cond ⟨< n 2⟩ :then n :else ⟨+ ⟨call :fn fib :args ⟦:n ⟨- n 1⟩⟧⟩ ⟨call :fn fib :args ⟦:n ⟨- n 2⟩⟧⟩⟩⟩ ⦄⟩"⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val res :field wasm⟩⟩
+  ⟨∧ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x03fib\x00\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name multi_recursive_fact :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name fact :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃ ⟨if :cond ⟨< n 2⟩ :then 1 :else ⟨* n ⟨call :fn fact :args ⟦:n ⟨- n 1⟩⟧⟩⟩⟩ ⦄⟩"⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val res :field wasm⟩⟩
+  ⟨∧ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x04fact\x00\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name multi_err_unknown_callee :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name main :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn ghost :args ⟦:a x⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 10⟩
+
+⟨test :name multi_err_dup_fn_name :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name f :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ x ⦄⟩ ⟨fn :name f :params ⟦(y i32)⟧ :ret i32 :effects pure :body ⦃ y ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 11⟩
+
+⟨test :name multi_err_missing_call_arg :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name add :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a b⟩ ⦄⟩ ⟨fn :name main :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn add :args ⟦:a x⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 12⟩
+
+⟨test :name multi_err_unknown_call_arg :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name add :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a b⟩ ⦄⟩ ⟨fn :name main :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn add :args ⟦:a x :z 1⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 12⟩
+
+⟨test :name multi_err_extra_call_arg :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name inc :params ⟦(a i32)⟧ :ret i32 :effects pure :body ⦃ ⟨+ a 1⟩ ⦄⟩ ⟨fn :name main :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ ⟨call :fn inc :args ⟦:a x :b 2⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 12⟩
+
+⟨test :name helper_compile_multi_subset_to_wasm_nonempty :body ⦃
+  ⟨let :name w :type ByteVec :val ⟨call :fn compile_multi_subset_to_wasm :args ⟦:src b"⟨fn :name id :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ x ⦄⟩"⟧⟩⟩
+  ⟨∧ ⟨> ⟨vec_len :vec w⟩ 8⟩ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨const :name ERR_UNKNOWN_STRUCT :type i32 :val 13⟩
+
+⟨const :name ERR_DUP_STRUCT :type i32 :val 14⟩
+
+⟨const :name ERR_UNKNOWN_FIELD :type i32 :val 15⟩
+
+⟨const :name ERR_DUP_FIELD :type i32 :val 16⟩
+
+⟨const :name ERR_MISSING_FIELD :type i32 :val 17⟩
+
+⟨const :name TY_STRUCT_BASE :type i32 :val 100⟩
+
+⟨struct :name FieldDef :fields ⟦(name_start i32) (name_end i32) (ty i32)⟧⟩
+
+⟨struct :name StructDef :fields ⟦(name_start i32) (name_end i32) (fields List<FieldDef>)⟧⟩
+
+⟨fn :name is_drop_ty :params ⟦(ty i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨≡ ty TY_I32⟩ ⟨≥ ty TY_STRUCT_BASE⟩⟩
+⦄⟩
+
+⟨fn :name types_compat :params ⟦(expected i32) (actual i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨≡ expected actual⟩ ⟨∨ ⟨≡ actual TY_BOT⟩ ⟨≡ expected TY_BOT⟩⟩⟩
+⦄⟩
+
+⟨fn :name find_local_ty :params ⟦(st CompilerState) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name locals :type List<LocalSlot> :val ⟨get :val st :field locals⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list locals⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name slot :type LocalSlot :val ⟨list_get :list locals :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val slot :field name_start⟩ :e2 ⟨get :val slot :field name_end⟩⟧⟩ :then ⟨return :val ⟨get :val slot :field ty⟩⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name add_local_ty :params ⟦(st CompilerState) (ns i32) (ne i32) (ty i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name d :type i32 :val ⟨get :val st :field depth⟩⟩
+  ⟨if :cond ⟨call :fn has_local_in_scope :args ⟦:st st :ns ns :ne ne :scope_depth d⟧⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_BINDING :pos ns⟧⟩
+    ⟨return :val -1⟩
+  ⦄ :else unit⟩
+  ⟨let :name idx :type i32 :val ⟨get :val st :field next_local⟩⟩
+  ⟨set :val st :field next_local :to ⟨+ idx 1⟩⟩
+  ⟨let :name slot :type LocalSlot :val ⟨new :type LocalSlot :fields ⟦:name_start ns :name_end ne :idx idx :depth d :ty ty⟧⟩⟩
+  ⟨list_push :list ⟨get :val st :field locals⟩ :val slot⟩
+  idx
+⦄⟩
+
+⟨fn :name find_struct :params ⟦(st CompilerState) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name structs :type List<StructDef> :val ⟨get :val st :field structs⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val st :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨list_len :list structs⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name sd :type StructDef :val ⟨list_get :list structs :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val sd :field name_start⟩ :e2 ⟨get :val sd :field name_end⟩⟧⟩ :then ⟨return :val i⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name find_field_idx :params ⟦(src Bytes) (fields List<FieldDef>) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list fields⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name fd :type FieldDef :val ⟨list_get :list fields :idx i⟩⟩
+    ⟨if :cond ⟨call :fn spans_eq :args ⟦:src src :s1 ns :e1 ne :s2 ⟨get :val fd :field name_start⟩ :e2 ⟨get :val fd :field name_end⟩⟧⟩ :then ⟨return :val i⟩ :else unit⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name parse_val_type :params ⟦(st CompilerState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨if :cond ⟨call :fn take_ident_kw :args ⟦:st st :kw b"i32"⟧⟩ :then ⟨return :val TY_I32⟩ :else unit⟩
+  ⟨let :name ts :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< ts 0⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name te :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name sidx :type i32 :val ⟨call :fn find_struct :args ⟦:st st :ns ts :ne te⟧⟩⟩
+  ⟨if :cond ⟨< sidx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_STRUCT :pos ts⟧⟩
+    ⟨return :val -1⟩
+  ⦄ :else unit⟩
+  ⟨+ TY_STRUCT_BASE sidx⟩
+⦄⟩
+
+⟨fn :name skip_angle_span :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name depth :type i32 :val 1⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨> depth 0⟩⟩ :body ⦃
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨cond :cases ⟦
+      (⟨≥ ⟨get :val st :field pos⟩ ⟨get :val st :field len⟩⟩ ⟨call :fn fail :args ⟦:st st :code ERR_EOF⟧⟩)
+      (⟨call :fn take_prefix :args ⟦:st st :pfx b"⟨"⟧⟩ ⟨≔ :var depth :val ⟨+ depth 1⟩⟩)
+      (⟨call :fn take_prefix :args ⟦:st st :pfx b"⟩"⟧⟩ ⟨≔ :var depth :val ⟨- depth 1⟩⟩)
+    ⟧ :else ⦃
+      ⟨set :val st :field pos :to ⟨+ ⟨get :val st :field pos⟩ 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_mem_op :params ⟦(st CompilerState) (op i32) (offset i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name out :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨vec_push :vec out :val op⟩
+  ⟨vec_push :vec out :val 2⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out out :val offset⟧⟩
+  unit
+⦄⟩
+
+⟨fn :name emit_multi_func_mem_wasm :params ⟦(out ByteVec) (funcs List<WasmFunc>)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name nf :type i32 :val ⟨list_len :list funcs⟩⟩
+  ⟨call :fn emit_wasm_header :args ⟦:out out⟧⟩
+  ; Type section: one type per function (i32 * n_params) -> (i32)
+  ⟨let :name tsec :type ByteVec :val ⟨vec_new :cap 32⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out tsec :val nf⟧⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨call :fn emit_func_type :args ⟦:out tsec :n_params ⟨get :val fn_def :field n_params⟩ :n_res 1⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_TYPE :payload tsec⟧⟩
+  ; Func section
+  ⟨let :name fsec :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out fsec :val nf⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨call :fn emit_uleb128 :args ⟦:out fsec :val i⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_FUNC :payload fsec⟧⟩
+  ; Memory section: 1 memory, min 1 page
+  ⟨let :name msec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec msec :val 1⟩
+  ⟨vec_push :vec msec :val 0⟩
+  ⟨vec_push :vec msec :val 1⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_MEM :payload msec⟧⟩
+  ; Global section: global 0 = mutable i32 $heap = 16
+  ⟨let :name gsec :type ByteVec :val ⟨vec_new :cap 8⟩⟩
+  ⟨vec_push :vec gsec :val 1⟩
+  ⟨vec_push :vec gsec :val WASM_VAL_I32⟩
+  ⟨vec_push :vec gsec :val 1⟩
+  ⟨vec_push :vec gsec :val WASM_OP_I32_CONST⟩
+  ⟨vec_push :vec gsec :val 16⟩
+  ⟨vec_push :vec gsec :val WASM_OP_END⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_GLOBAL :payload gsec⟧⟩
+  ; Export section: exported functions + memory
+  ⟨let :name nexp :type i32 :val 1⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨when :cond ⟨get :val fn_def :field export⟩ :then ⟨≔ :var nexp :val ⟨+ nexp 1⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name esec :type ByteVec :val ⟨vec_new :cap 64⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out esec :val nexp⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨when :cond ⟨get :val fn_def :field export⟩ :then ⦃
+      ⟨call :fn emit_export_func :args ⟦:out esec :name ⟨get :val fn_def :field name⟩ :func_idx i⟧⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_name :args ⟦:out esec :name b"memory"⟧⟩
+  ⟨vec_push :vec esec :val WASM_EXPORT_MEM⟩
+  ⟨vec_push :vec esec :val 0⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_EXPORT :payload esec⟧⟩
+  ; Code section
+  ⟨let :name csec :type ByteVec :val ⟨vec_new :cap 128⟩⟩
+  ⟨call :fn emit_uleb128 :args ⟦:out csec :val nf⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i nf⟩ :body ⦃
+    ⟨let :name fn_def :type WasmFunc :val ⟨list_get :list funcs :idx i⟩⟩
+    ⟨call :fn emit_func_body_locals :args ⟦:out csec :n_i32_locals ⟨get :val fn_def :field n_i32_locals⟩ :body ⟨get :val fn_def :field body⟩⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_section :args ⟦:out out :sec_id WASM_SEC_CODE :payload csec⟧⟩
+⦄⟩
+
+⟨fn :name parse_struct_def :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":name"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name sn_s :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< sn_s 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name sn_e :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨if :cond ⟨≥ ⟨call :fn find_struct :args ⟦:st st :ns sn_s :ne sn_e⟧⟩ 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_STRUCT :pos sn_s⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":fields"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟦"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fields :type List<FieldDef> :val ⟨list_new :elem FieldDef :cap 8⟩⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟧"⟧⟩⟩⟩ :body ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"("⟧⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name fn_s :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< fn_s 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name fn_e :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨if :cond ⟨≥ ⟨call :fn find_field_idx :args ⟦:src ⟨get :val st :field src⟩ :fields fields :ns fn_s :ne fn_e⟧⟩ 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_FIELD :pos fn_s⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name fty :type i32 :val ⟨call :fn parse_val_type :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< fty 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b")"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨list_push :list fields :val ⟨new :type FieldDef :fields ⟦:name_start fn_s :name_end fn_e :ty fty⟧⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨list_push :list ⟨get :val st :field structs⟩ :val ⟨new :type StructDef :fields ⟦:name_start sn_s :name_end sn_e :fields fields⟧⟩⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_new :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name new_pos :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":type"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name ts :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< ts 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name te :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name sidx :type i32 :val ⟨call :fn find_struct :args ⟦:st st :ns ts :ne te⟧⟩⟩
+  ⟨if :cond ⟨< sidx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_STRUCT :pos ts⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name sd :type StructDef :val ⟨list_get :list ⟨get :val st :field structs⟩ :idx sidx⟩⟩
+  ⟨let :name fields :type List<FieldDef> :val ⟨get :val sd :field fields⟩⟩
+  ⟨let :name n_fields :type i32 :val ⟨list_len :list fields⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":fields"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟦"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fbufs :type List<ByteVec> :val ⟨list_new :elem ByteVec :cap 8⟩⟩
+  ⟨let :name seen :type List<i32> :val ⟨list_new :elem i32 :cap 8⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n_fields⟩ :body ⦃
+    ⟨list_push :list fbufs :val ⟨vec_new :cap 8⟩⟩
+    ⟨list_push :list seen :val 0⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name outer_body :type ByteVec :val ⟨get :val st :field body⟩⟩
+  ⟨let :name provided :type i32 :val 0⟩
+  ⟨while :cond ⟨∧ ⟨get :val st :field ok⟩ ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b"⟧"⟧⟩⟩⟩ :body ⦃
+    ⟨call :fn skip_ws_c :args ⟦:st st⟧⟩
+    ⟨if :cond ⟨¬ ⟨call :fn take_prefix :args ⟦:st st :pfx b":"⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_SYNTAX⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨let :name ls :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+    ⟨when :cond ⟨< ls 0⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name le :type i32 :val ⟨get :val st :field pos⟩⟩
+    ⟨let :name fidx :type i32 :val ⟨call :fn find_field_idx :args ⟦:src ⟨get :val st :field src⟩ :fields fields :ns ls :ne le⟧⟩⟩
+    ⟨if :cond ⟨< fidx 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_FIELD :pos ls⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨if :cond ⟨≠ ⟨list_get :list seen :idx fidx⟩ 0⟩ :then ⦃
+      ⟨call :fn fail_at :args ⟦:st st :code ERR_DUP_FIELD :pos ls⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨list_set :list seen :idx fidx :val 1⟩
+    ⟨let :name fbuf :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+    ⟨set :val st :field body :to fbuf⟩
+    ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+    ⟨set :val st :field body :to outer_body⟩
+    ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+    ⟨let :name fd :type FieldDef :val ⟨list_get :list fields :idx fidx⟩⟩
+    ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected ⟨get :val fd :field ty⟩ :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+      ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+      ⟨return :val unit⟩
+    ⦄ :else unit⟩
+    ⟨list_set :list fbufs :idx fidx :val fbuf⟩
+    ⟨≔ :var provided :val ⟨+ provided 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨if :cond ⟨≠ provided n_fields⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_MISSING_FIELD :pos new_pos⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ; Bump-allocate 4 * n_fields bytes via mutable global 0 ($heap)
+  ⟨let :name tmp_idx :type i32 :val ⟨get :val st :field next_local⟩⟩
+  ⟨set :val st :field next_local :to ⟨+ tmp_idx 1⟩⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_GLOBAL_GET⟧⟩
+  ⟨call :fn emit_u32 :args ⟦:st st :val 0⟧⟩
+  ⟨call :fn emit_local_set :args ⟦:st st :idx tmp_idx⟧⟩
+  ⟨call :fn emit_local_get :args ⟦:st st :idx tmp_idx⟧⟩
+  ⟨call :fn emit_i32_const :args ⟦:st st :val ⟨* n_fields 4⟩⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_I32_ADD⟧⟩
+  ⟨call :fn emit_op :args ⟦:st st :op WASM_OP_GLOBAL_SET⟧⟩
+  ⟨call :fn emit_u32 :args ⟦:st st :val 0⟧⟩
+  ⟨≔ :var i :val 0⟩
+  ⟨while :cond ⟨< i n_fields⟩ :body ⦃
+    ⟨call :fn emit_local_get :args ⟦:st st :idx tmp_idx⟧⟩
+    ⟨call :fn vec_append_vec :args ⟦:out outer_body :src ⟨list_get :list fbufs :idx i⟩⟧⟩
+    ⟨call :fn emit_mem_op :args ⟦:st st :op WASM_OP_I32_STORE :offset ⟨* i 4⟩⟧⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨call :fn emit_local_get :args ⟦:st st :idx tmp_idx⟧⟩
+  ⟨set :val st :field last_ty :to ⟨+ TY_STRUCT_BASE sidx⟩⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_get :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":val"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name obj_ty :type i32 :val ⟨get :val st :field last_ty⟩⟩
+  ⟨if :cond ⟨< obj_ty TY_STRUCT_BASE⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name sidx :type i32 :val ⟨- obj_ty TY_STRUCT_BASE⟩⟩
+  ⟨let :name sd :type StructDef :val ⟨list_get :list ⟨get :val st :field structs⟩ :idx sidx⟩⟩
+  ⟨let :name fields :type List<FieldDef> :val ⟨get :val sd :field fields⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":field"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fs :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< fs 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fe :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name fidx :type i32 :val ⟨call :fn find_field_idx :args ⟦:src ⟨get :val st :field src⟩ :fields fields :ns fs :ne fe⟧⟩⟩
+  ⟨if :cond ⟨< fidx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_FIELD :pos fs⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_mem_op :args ⟦:st st :op WASM_OP_I32_LOAD :offset ⟨* fidx 4⟩⟧⟩
+  ⟨let :name fd :type FieldDef :val ⟨list_get :list fields :idx fidx⟩⟩
+  ⟨set :val st :field last_ty :to ⟨get :val fd :field ty⟩⟩
+  unit
+⦄⟩
+
+⟨fn :name compile_set :params ⟦(st CompilerState)⟧ :ret Unit :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":val"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name obj_ty :type i32 :val ⟨get :val st :field last_ty⟩⟩
+  ⟨if :cond ⟨< obj_ty TY_STRUCT_BASE⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨let :name sidx :type i32 :val ⟨- obj_ty TY_STRUCT_BASE⟩⟩
+  ⟨let :name sd :type StructDef :val ⟨list_get :list ⟨get :val st :field structs⟩ :idx sidx⟩⟩
+  ⟨let :name fields :type List<FieldDef> :val ⟨get :val sd :field fields⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":field"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fs :type i32 :val ⟨call :fn scan_ident_span :args ⟦:st st⟧⟩⟩
+  ⟨when :cond ⟨< fs 0⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fe :type i32 :val ⟨get :val st :field pos⟩⟩
+  ⟨let :name fidx :type i32 :val ⟨call :fn find_field_idx :args ⟦:src ⟨get :val st :field src⟩ :fields fields :ns fs :ne fe⟧⟩⟩
+  ⟨if :cond ⟨< fidx 0⟩ :then ⦃
+    ⟨call :fn fail_at :args ⟦:st st :code ERR_UNKNOWN_FIELD :pos fs⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_label :args ⟦:st st :lbl b":to"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn compile_item :args ⟦:st st :allow_let false⟧⟩
+  ⟨when :cond ⟨¬ ⟨get :val st :field ok⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨let :name fd :type FieldDef :val ⟨list_get :list fields :idx fidx⟩⟩
+  ⟨if :cond ⟨¬ ⟨call :fn types_compat :args ⟦:expected ⟨get :val fd :field ty⟩ :actual ⟨get :val st :field last_ty⟩⟧⟩⟩ :then ⦃
+    ⟨call :fn fail :args ⟦:st st :code ERR_TYPE_MISMATCH⟧⟩
+    ⟨return :val unit⟩
+  ⦄ :else unit⟩
+  ⟨when :cond ⟨¬ ⟨call :fn expect_prefix :args ⟦:st st :pfx b"⟩"⟧⟩⟩ :then ⟨return :val unit⟩⟩
+  ⟨call :fn emit_mem_op :args ⟦:st st :op WASM_OP_I32_STORE :offset ⟨* fidx 4⟩⟧⟩
+  ⟨set :val st :field last_ty :to TY_UNIT⟩
+  unit
+⦄⟩
+
+⟨test :name struct_new_get_set_wasm :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Vec2 :fields ⟦(x i32) (y i32)⟧⟩ ⟨fn :name make_and_sum :params ⟦(a i32) (b i32)⟧ :ret i32 :effects mem :body ⦃ ⟨let :name p :type Vec2 :val ⟨new :type Vec2 :fields ⟦:y b :x a⟧⟩⟩ ⟨set :val p :field x :to ⟨+ ⟨get :val p :field x⟩ 10⟩⟩ ⟨+ ⟨get :val p :field x⟩ ⟨get :val p :field y⟩⟩ ⦄⟩"⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name w :type ByteVec :val ⟨get :val res :field wasm⟩⟩
+  ⟨∧ ⟨call :fn vec_starts_with :args ⟦:v w :prefix b"\x00asm\x01\x00\x00\x00"⟧⟩ ⟨∧ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x05\x03\x01\x00\x01"⟧⟩ ⟨call :fn vec_contains :args ⟦:v w :needle b"\x06\x06\x01\x7f\x01\x41\x10\x0b"⟧⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name struct_pass_and_return_fn :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name add_pts_sum :params ⟦(ax i32) (ay i32) (bx i32) (by i32)⟧ :ret i32 :effects mem :body ⦃ ⟨let :name p1 :type Pair :val ⟨call :fn mk_pair :args ⟦:u ax :v ay⟧⟩⟩ ⟨let :name p2 :type Pair :val ⟨call :fn mk_pair :args ⟦:u bx :v by⟧⟩⟩ ⟨call :fn dot_pair :args ⟦:a p1 :b p2⟧⟩ ⦄⟩ ⟨struct :name Pair :fields ⟦(u i32) (v i32)⟧⟩ ⟨fn :name mk_pair :params ⟦(u i32) (v i32)⟧ :ret Pair :effects alloc :body ⦃ ⟨new :type Pair :fields ⟦:u u :v v⟧⟩ ⦄⟩ ⟨fn :name dot_pair :params ⟦(a Pair) (b Pair)⟧ :ret i32 :effects pure :body ⦃ ⟨+ ⟨* ⟨get :val a :field u⟩ ⟨get :val b :field u⟩⟩ ⟨* ⟨get :val a :field v⟩ ⟨get :val b :field v⟩⟩⟩ ⦄⟩"⟧⟩⟩
+  ⟨get :val res :field ok⟩
+⦄ :expect true⟩
+
+⟨test :name struct_err_dup_struct :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name S :fields ⟦(a i32)⟧⟩ ⟨struct :name S :fields ⟦(b i32)⟧⟩ ⟨fn :name f :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ x ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 14⟩
+
+⟨test :name struct_err_dup_field_def :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name S :fields ⟦(a i32) (a i32)⟧⟩ ⟨fn :name f :params ⟦(x i32)⟧ :ret i32 :effects pure :body ⦃ x ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 16⟩
+
+⟨test :name struct_err_unknown_in_new :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name f :params ⟦(x i32)⟧ :ret i32 :effects alloc :body ⦃ ⟨let :name s :type i32 :val ⟨new :type Ghost :fields ⟦:a x⟧⟩⟩ x ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 13⟩
+
+⟨test :name struct_err_unknown_in_param :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name f :params ⟦(p Ghost)⟧ :ret i32 :effects pure :body ⦃ 0 ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 13⟩
+
+⟨test :name struct_err_unknown_in_ret :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨fn :name f :params ⟦(x i32)⟧ :ret Ghost :effects pure :body ⦃ x ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 13⟩
+
+⟨test :name struct_err_unknown_field_get :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Box :fields ⟦(v i32)⟧⟩ ⟨fn :name f :params ⟦(b Box)⟧ :ret i32 :effects pure :body ⦃ ⟨get :val b :field nope⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 15⟩
+
+⟨test :name struct_err_unknown_field_set :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Box :fields ⟦(v i32)⟧⟩ ⟨fn :name f :params ⟦(b Box)⟧ :ret i32 :effects mem :body ⦃ ⟨set :val b :field nope :to 1⟩ 0 ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 15⟩
+
+⟨test :name struct_err_unknown_field_new :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Box :fields ⟦(v i32)⟧⟩ ⟨fn :name f :params ⟦(x i32)⟧ :ret Box :effects alloc :body ⦃ ⟨new :type Box :fields ⟦:nope x⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 15⟩
+
+⟨test :name struct_err_missing_field_new :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Vec2 :fields ⟦(x i32) (y i32)⟧⟩ ⟨fn :name f :params ⟦(a i32)⟧ :ret Vec2 :effects alloc :body ⦃ ⟨new :type Vec2 :fields ⟦:x a⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 17⟩
+
+⟨test :name struct_err_dup_field_new :body ⦃
+  ⟨let :name res :type CompileOut :val ⟨call :fn compile_multi_subset :args ⟦:src b"⟨struct :name Vec2 :fields ⟦(x i32) (y i32)⟧⟩ ⟨fn :name f :params ⟦(a i32)⟧ :ret Vec2 :effects alloc :body ⦃ ⟨new :type Vec2 :fields ⟦:x a :x a⟧⟩ ⦄⟩"⟧⟩⟩
+  ⟨if :cond ⟨get :val res :field ok⟩ :then 0 :else ⟨get :val res :field err_code⟩⟩
+⦄ :expect 16⟩

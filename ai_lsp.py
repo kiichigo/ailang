@@ -19,6 +19,60 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compiler_v17 as comp
 
 
+def _scan_balanced_span(src: str, start_off: int) -> int:
+    """Scan balanced delimiter form starting at start_off; returns end offset (exclusive)."""
+    n = len(src)
+    depth = 0
+    i = start_off
+    while i < n:
+        c = src[i]
+        if c == "'":
+            if i + 1 < n and src[i + 1] == '\\':
+                i = min(n, i + 4) if (i + 3 < n and src[i + 3] == "'") else min(n, i + 2)
+            elif i + 2 < n and src[i + 2] == "'":
+                i += 3
+            else:
+                i += 1
+                while i < n and src[i] != "'":
+                    i += 1
+                i = min(n, i + 1)
+            continue
+        elif c == 'b' and i + 1 < n and src[i + 1] == '"':
+            i += 2
+            while i < n and src[i] != '"':
+                if src[i] == '\\':
+                    i += 2
+                else:
+                    i += 1
+            i = min(n, i + 1)
+            continue
+        elif c == ';':
+            while i < n and src[i] != '\n':
+                i += 1
+            continue
+        elif c in ('⟨', '⟦', '⦃', '('):
+            depth += 1
+        elif c in ('⟩', '⟧', '⦄', ')'):
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _collect_new_structs(node: Any, out: Set[str]):
+    if isinstance(node, comp.Form):
+        if node.kind == 'ANGLE' and node.items:
+            head = node.items[0]
+            if isinstance(head, comp.Atom) and head.kind == 'IDENT' and head.value == 'new':
+                for i in range(1, len(node.items) - 1, 2):
+                    k, v = node.items[i], node.items[i + 1]
+                    if isinstance(k, comp.Atom) and k.value == ':type' and isinstance(v, comp.Atom):
+                        out.add(unwrap_type_name(v.value))
+        for item in node.items:
+            _collect_new_structs(item, out)
+
+
 def unwrap_type_name(ty: str) -> str:
     while ty.startswith('List<') and ty.endswith('>'):
         ty = ty[5:-1]
@@ -67,45 +121,7 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
     n = len(src)
     for form in forms:
         start_off = offset(form.line, form.col)
-        depth = 0
-        i = start_off
-        while i < n:
-            c = src[i]
-            if c == "'":
-                # Skip char literal (handles 'a', ''' unescaped, and '\x' escaped like '\'' and '\\')
-                if i + 1 < n and src[i + 1] == '\\':
-                    i = min(n, i + 4) if (i + 3 < n and src[i + 3] == "'") else min(n, i + 2)
-                elif i + 2 < n and src[i + 2] == "'":
-                    i += 3
-                else:
-                    i += 1
-                    while i < n and src[i] != "'":
-                        i += 1
-                    i += 1
-                continue
-            elif c == 'b' and i + 1 < n and src[i + 1] == '"':
-                # Skip b"..." literal
-                i += 2
-                while i < n and src[i] != '"':
-                    if src[i] == '\\':
-                        i += 2
-                    else:
-                        i += 1
-                i += 1
-                continue
-            elif c == ';':
-                while i < n and src[i] != '\n':
-                    i += 1
-                continue
-            elif c in ('⟨', '⟦', '⦃', '('):
-                depth += 1
-            elif c in ('⟩', '⟧', '⦄', ')'):
-                depth -= 1
-                if depth == 0:
-                    i += 1
-                    break
-            i += 1
-        end_off = i
+        end_off = _scan_balanced_span(src, start_off)
         head = form.items[0].value
         if head == 'fn':
             args = comp.extract_labeled_args(form.items[1:], form.line, form.col,
@@ -124,6 +140,8 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
             if base_ret in known_structs:
                 structs_used.add(base_ret)
             collect_refs(args[':body'], calls, structs_used, known_structs)
+            new_structs: Set[str] = set()
+            _collect_new_structs(args[':body'], new_structs)
             res.append({
                 "kind": "fn",
                 "name": name,
@@ -132,6 +150,7 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
                 "effects": eff,
                 "calls": sorted(calls),
                 "structs": sorted(structs_used),
+                "new_structs": sorted(new_structs),
                 "start": start_off,
                 "end": end_off,
                 "text": src[start_off:end_off],
@@ -182,11 +201,14 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
             calls = set()
             structs_used = set()
             collect_refs(args[':body'], calls, structs_used, known_structs)
+            new_structs: Set[str] = set()
+            _collect_new_structs(args[':body'], new_structs)
             res.append({
                 "kind": "test",
                 "name": name,
                 "calls": sorted(calls),
                 "structs": sorted(structs_used),
+                "new_structs": sorted(new_structs),
                 "start": start_off,
                 "end": end_off,
                 "text": src[start_off:end_off],
@@ -309,7 +331,7 @@ def cmd_slice(path: str, sym_name: str):
         for s in sorted(ref_structs) if s in structs_by_name
     ]
     callers = [it["name"] for it in items if sym_name in it.get("calls", []) or sym_name in it.get("structs", [])]
-    print(json.dumps({
+    payload = {
         "ok": True,
         "target": target["name"],
         "kind": target["kind"],
@@ -318,7 +340,12 @@ def cmd_slice(path: str, sym_name: str):
         "struct_definitions": struct_defs,
         "callers": callers,
         "elapsed_ms": _ms(t0),
-    }, ensure_ascii=False, indent=2))
+    }
+    if target["kind"] == "struct":
+        constructed_by = [it["name"] for it in items if sym_name in it.get("new_structs", [])]
+        payload["constructed_by"] = constructed_by
+        payload["typed_by"] = [c for c in callers if c not in constructed_by]
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 
@@ -354,14 +381,19 @@ def cmd_slice_many(path: str, sym_names: List[str]):
             for s in sorted(ref_structs) if s in structs_by_name
         ]
         callers = [it["name"] for it in items if sym_name in it.get("calls", []) or sym_name in it.get("structs", [])]
-        slices.append({
+        entry = {
             "target": target["name"],
             "kind": target["kind"],
             "source": target["text"],
             "callee_signatures": callee_sigs,
             "struct_definitions": struct_defs,
             "callers": callers,
-        })
+        }
+        if target["kind"] == "struct":
+            constructed_by = [it["name"] for it in items if sym_name in it.get("new_structs", [])]
+            entry["constructed_by"] = constructed_by
+            entry["typed_by"] = [c for c in callers if c not in constructed_by]
+        slices.append(entry)
     ok = len(missing) == 0
     print(json.dumps({"ok": ok, "slices": slices, "missing": missing, "elapsed_ms": _ms(t0)}, ensure_ascii=False, indent=2))
     if not ok:
@@ -666,42 +698,7 @@ def _node_span(src: str, line_starts: List[int], node: Any):
     start_off = line_starts[node.line - 1] + (node.col - 1)
     n = len(src)
     if isinstance(node, comp.Form):
-        depth = 0
-        i = start_off
-        while i < n:
-            c = src[i]
-            if c == "'":
-                if i + 1 < n and src[i + 1] == '\\':
-                    i += 4
-                elif i + 2 < n and src[i + 2] == "'":
-                    i += 3
-                else:
-                    i += 1
-                    while i < n and src[i] != "'":
-                        i += 1
-                    i += 1
-                continue
-            elif c == 'b' and i + 1 < n and src[i + 1] == '"':
-                i += 2
-                while i < n and src[i] != '"':
-                    if src[i] == '\\':
-                        i += 2
-                    else:
-                        i += 1
-                i += 1
-                continue
-            elif c == ';':
-                while i < n and src[i] != '\n':
-                    i += 1
-                continue
-            elif c in ('⟨', '⟦', '⦃', '('):
-                depth += 1
-            elif c in ('⟩', '⟧', '⦄', ')'):
-                depth -= 1
-                if depth == 0:
-                    return start_off, i + 1
-            i += 1
-        return start_off, n
+        return start_off, _scan_balanced_span(src, start_off)
     # Atom span
     i = start_off
     if i < n and src[i] == 'b' and i + 1 < n and src[i + 1] == '"':

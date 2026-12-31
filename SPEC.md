@@ -1,4 +1,4 @@
-# AI-Lang (Phase 41) Specification
+# AI-Lang (Phase 42) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -156,7 +156,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 ## Tooling (`ailang/ai_lsp.py`)
 - `python3 ailang/ai_lsp.py symbols <file.ai>` (resolves imported files with `"from"` tags; emits `elapsed_ms`)
 - `python3 ailang/ai_lsp.py slice <file.ai> <symbol>` (resolves imported callees and structs with `"from"` tags; emits `elapsed_ms`)
-- `python3 ailang/ai_lsp.py slice-many <file.ai> <sym1> [sym2 ...]` (fetches multiple symbol slices in a single CLI call; emits `slices` with `callee_signatures`/`struct_definitions`/`callers` matching `slice`, plus `missing` and `elapsed_ms`)
+- `python3 ailang/ai_lsp.py slice-many <file.ai> <sym1> [sym2 ...]` (fetches multiple symbol slices in a single CLI call; emits `slices` with `callee_signatures`/`struct_definitions`/`callers` (plus `constructed_by`/`typed_by` for `struct` targets) matching `slice`, plus `missing` and `elapsed_ms`)
 - `python3 ailang/ai_lsp.py check <file.ai>` (syntax, import, type, and effect check without writing `.wasm` or running Node tests)
 - `python3 ailang/ai_lsp.py upsert [--no-test] <file.ai> <symbol> <snippet.ai|-> <out.wasm>` (matches by `(kind, name)`; emits `compile_ms`/`test_ms`/`elapsed_ms`; for `import` forms, pass `:path` string e.g. `std_bytes.ai`)
 - `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "kind"?, "code"|"file"|"delete": true}`; parses base file once ($O(N)$), matches by `(kind, name)`, rejects ambiguous deletes with `E_AMBIGUOUS_SYMBOL`, reports `op_index` on manifest/snippet errors, preserves structured `CompileError` payloads (`code`/`line`/`col`/`expected`/`actual`), and uniformly emits `committed`/`elapsed_ms`; `compile_ms`/`test_ms` included on compile/test)
@@ -165,7 +165,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>` (rejects ambiguous same-name symbols with `E_AMBIGUOUS_SYMBOL`; emits `compile_ms`/`test_ms`/`elapsed_ms`)
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; exits `1` when any test fails; reports `actual`/`expected` and delimiter mismatch `expected`/`actual`/`open_line`/`open_col`; missing CLI args return JSON `E_BAD_ARGS` with exit `1`)
 
-## Notes & Idioms (Phase 41)
+## Notes & Idioms (Phase 42)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.
