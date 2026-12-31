@@ -419,6 +419,7 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
             print(json.dumps({
                 "ok": False,
                 "committed": False,
+                "symbol": sym_name,
                 "elapsed_ms": _ms(t0),
                 "error": {"code": "E_SNIPPET_MISMATCH",
                           "message": f"Snippet must define exactly one symbol named '{sym_name}'"}
@@ -426,12 +427,21 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
             sys.exit(1)
     except comp.CompileError as e:
         e.payload["committed"] = False
+        e.payload["symbol"] = sym_name
         e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
     snip_kind = snip_items[0]["kind"]
-    items = extract_top_level_spans(src)
+    try:
+        items = extract_top_level_spans(src)
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        e.payload["symbol"] = sym_name
+        e.payload["kind"] = snip_kind
+        e.payload["elapsed_ms"] = _ms(t0)
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
     by_key = {(it["kind"], it["name"]): it for it in items}
     if (snip_kind, sym_name) in by_key:
         it = by_key[(snip_kind, sym_name)]
@@ -532,10 +542,13 @@ def cmd_delete(path: str, sym_name: str, wasm_out: str, sym_kind: str = None):
     items = extract_top_level_spans(src)
     matches = [it for it in items if it["name"] == sym_name and (sym_kind is None or it["kind"] == sym_kind)]
     if not matches:
-        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}))
+        payload = {"ok": False, "committed": False, "symbol": sym_name, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}
+        if sym_kind is not None:
+            payload["kind"] = sym_kind
+        print(json.dumps(payload, ensure_ascii=False))
         sys.exit(1)
     if len(matches) > 1 and sym_kind is None:
-        print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {[m['kind'] for m in matches]}; specify kind"}}))
+        print(json.dumps({"ok": False, "committed": False, "symbol": sym_name, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {[m['kind'] for m in matches]}; specify kind"}}, ensure_ascii=False))
         sys.exit(1)
     it = matches[0]
     new_src = (src[:it["start"]].rstrip() + "\n\n" + src[it["end"]:].lstrip()).strip() + "\n"
@@ -594,11 +607,25 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
     ]
     by_key: Dict[tuple, int] = {(r["kind"], r["name"]): i for i, r in enumerate(form_list)}
 
+    def _batch_op_err(idx: int, code: str, message: str, symbol: str = None, kind: str = None):
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "committed": False,
+            "op_index": idx,
+            "elapsed_ms": _ms(t0),
+            "error": {"code": code, "message": message},
+        }
+        if symbol is not None:
+            payload["symbol"] = symbol
+        if kind is not None:
+            payload["kind"] = kind
+        print(json.dumps(payload, ensure_ascii=False))
+        sys.exit(1)
+
     applied = []
     for idx, op in enumerate(ops):
         if not isinstance(op, dict) or "symbol" not in op:
-            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
-            sys.exit(1)
+            _batch_op_err(idx, "E_BAD_MANIFEST", f"Entry {idx} missing 'symbol'", kind=op.get("kind") if isinstance(op, dict) else None)
         sym_name = op["symbol"]
         op_kind = op.get("kind")
         if op.get("delete"):
@@ -607,12 +634,10 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
                 if not r["deleted"] and r["name"] == sym_name and (op_kind is None or r["kind"] == op_kind)
             ]
             if not match_idxs:
-                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
-                sys.exit(1)
+                _batch_op_err(idx, "E_NOT_FOUND", f"Symbol '{sym_name}' not found", symbol=sym_name, kind=op_kind)
             if len(match_idxs) > 1 and op_kind is None:
                 kinds = [form_list[i]["kind"] for i in match_idxs]
-                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {kinds}; specify 'kind'"}}, ensure_ascii=False))
-                sys.exit(1)
+                _batch_op_err(idx, "E_AMBIGUOUS_SYMBOL", f"Multiple symbols named '{sym_name}': {kinds}; specify 'kind'", symbol=sym_name)
             rec = form_list[match_idxs[0]]
             rec["deleted"] = True
             by_key.pop((rec["kind"], rec["name"]), None)
@@ -622,33 +647,35 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
         if "code" in op:
             snippet = op["code"].strip()
         elif "file" in op:
-            with open(op["file"], 'r', encoding='utf-8') as sf:
-                snippet = sf.read().strip()
+            try:
+                with open(op["file"], 'r', encoding='utf-8') as sf:
+                    snippet = sf.read().strip()
+            except OSError as e:
+                _batch_op_err(idx, "E_FILE_NOT_FOUND", f"Failed to read snippet file '{op['file']}': {e}", symbol=sym_name, kind=op_kind)
         else:
-            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} ('{sym_name}') must provide 'code', 'file', or 'delete': true"}}, ensure_ascii=False))
-            sys.exit(1)
+            _batch_op_err(idx, "E_BAD_MANIFEST", f"Entry {idx} ('{sym_name}') must provide 'code', 'file', or 'delete': true", symbol=sym_name, kind=op_kind)
 
         try:
             snip_items = extract_top_level_spans(snippet)
             if len(snip_items) != 1:
                 raise ValueError(f"Snippet for '{sym_name}' must contain exactly 1 top-level form, found {len(snip_items)}")
             if snip_items[0]["name"] != sym_name:
-                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_SYMBOL_MISMATCH", "message": f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'"}}, ensure_ascii=False))
-                sys.exit(1)
+                _batch_op_err(idx, "E_SYMBOL_MISMATCH", f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'", symbol=sym_name, kind=snip_items[0]["kind"])
         except comp.CompileError as e:
             e.payload["committed"] = False
             e.payload["op_index"] = idx
+            e.payload["symbol"] = sym_name
+            if op_kind is not None:
+                e.payload["kind"] = op_kind
             e.payload["elapsed_ms"] = _ms(t0)
             print(json.dumps(e.payload, ensure_ascii=False))
             sys.exit(1)
         except Exception as e:
-            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
-            sys.exit(1)
+            _batch_op_err(idx, "E_BAD_SNIPPET", str(e), symbol=sym_name, kind=op_kind)
 
         snip_kind = snip_items[0]["kind"]
         if op_kind is not None and op_kind != snip_kind:
-            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_KIND_MISMATCH", "message": f"Manifest kind '{op_kind}' does not match snippet kind '{snip_kind}'"}}, ensure_ascii=False))
-            sys.exit(1)
+            _batch_op_err(idx, "E_KIND_MISMATCH", f"Manifest kind '{op_kind}' does not match snippet kind '{snip_kind}'", symbol=sym_name, kind=op_kind)
         key = (snip_kind, sym_name)
         if key in by_key:
             form_list[by_key[key]]["text"] = snippet
