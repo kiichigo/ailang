@@ -1,4 +1,4 @@
-; AI-Lang Standard Library: std_bytes.ai (spec: Phase 28)
+; AI-Lang Standard Library: std_bytes.ai (spec: Phase 29)
 ; Reusable pure byte/character predicates and slice comparisons.
 
 ⟨fn :name is_ws :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
@@ -336,5 +336,53 @@
     ⟨≡ ⟨call :fn bytes_find_sub :args ⟦:src b"abc" :offset 2 :needle b""⟧⟩ 2⟩
     ⟨call :fn bytes_eq :args ⟦:a t1 :b b"hi world"⟧⟩
     ⟨≡ ⟨bytes_len :buf t2⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨fn :name find_byte_in_range :params ⟦(src Bytes) (start i32) (end i32) (target i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val ⟨if :cond ⟨< start 0⟩ :then 0 :else start⟩⟩
+  ⟨let :name hi :type i32 :val ⟨if :cond ⟨> end n⟩ :then n :else end⟩⟩
+  ⟨while :cond ⟨< i hi⟩ :body ⦃
+    ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ target⟩ :then ⟨return :val i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name trim_range_start :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name i :type i32 :val ⟨if :cond ⟨< start 0⟩ :then 0 :else start⟩⟩
+  ⟨let :name hi :type i32 :val ⟨if :cond ⟨> end n⟩ :then n :else end⟩⟩
+  ⟨while :cond ⟨∧ ⟨< i hi⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  i
+⦄⟩
+
+⟨fn :name trim_range_end :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name lo :type i32 :val ⟨if :cond ⟨< start 0⟩ :then 0 :else start⟩⟩
+  ⟨let :name e :type i32 :val ⟨if :cond ⟨> end n⟩ :then n :else end⟩⟩
+  ⟨while :cond ⟨∧ ⟨> e lo⟩ ⟨call :fn is_ws :args ⟦:ch ⟨bytes_get :buf src :idx ⟨- e 1⟩⟩⟧⟩⟩ :body ⦃
+    ⟨≔ :var e :val ⟨- e 1⟩⟩
+  ⦄⟩
+  e
+⦄⟩
+
+⟨test :name test_bytes_range_v29 :body ⦃
+  ⟨let :name s :type Bytes :val b"  a=1 \r\n  b=2  "⟩
+  ⟨let :name eq1 :type i32 :val ⟨call :fn find_byte_in_range :args ⟦:src s :start 0 :end 7 :target '='⟧⟩⟩
+  ⟨let :name eq_miss :type i32 :val ⟨call :fn find_byte_in_range :args ⟦:src s :start 4 :end 7 :target '='⟧⟩⟩
+  ⟨let :name ts :type i32 :val ⟨call :fn trim_range_start :args ⟦:src s :start 0 :end 7⟧⟩⟩
+  ⟨let :name te :type i32 :val ⟨call :fn trim_range_end :args ⟦:src s :start 0 :end 7⟧⟩⟩
+  ⟨let :name nl :type i32 :val ⟨call :fn find_byte_in_range :args ⟦:src s :start 0 :end ⟨bytes_len :buf s⟩ :target '\n'⟧⟩⟩
+  ⟨∧
+    ⟨≡ eq1 3⟩
+    ⟨≡ eq_miss -1⟩
+    ⟨≡ ts 2⟩
+    ⟨≡ te 5⟩
+    ⟨≡ nl 7⟩
+    ⟨call :fn bytes_eq_range :args ⟦:src s :start ts :end te :target b"a=1"⟧⟩
   ⟩
 ⦄ :expect true⟩

@@ -1,4 +1,4 @@
-# AI-Lang (Phase 28) Specification
+# AI-Lang (Phase 29) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -44,10 +44,11 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `import`: resolves `:path` relative to the importing file; duplicate/diamond imports are deduplicated, cycles fail with `E_IMPORT_CYCLE`. Imported files contribute `const`, `struct`, and `fn` definitions only.
 - `const`: named `i32` or `bool` constant usable in expressions AND as `match` case patterns.
 - `fn`: top-level functions support recursion, mutual recursion, and forward references regardless of declaration order.
+- `test`: `:expect` is checked via `≡` (scalar equality: `i32`/`char` or `bool`; to assert `Bytes` content, compare with `bytes_eq`/`bytes_eq_range` and use `:expect true`).
 
 ### Standard Library Signatures
 `std_bytes.ai`:
-- `is_ws`, `is_digit`, `is_lower`, `is_upper`, `is_alpha`, `is_alnum`, `is_ident_cont`: `⟦(ch i32)⟧ -> bool` (`pure`; `is_ident_cont` includes `'_'`)
+- `is_ws`, `is_digit`, `is_lower`, `is_upper`, `is_alpha`, `is_alnum`, `is_ident_cont`: `⟦(ch i32)⟧ -> bool` (`pure`; `is_ws` matches `' '`, `'\t'`, `'\n'`, `'\r'`; `is_ident_cont` includes `'_'`)
 - `skip_ws`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`)
 - `bytes_eq`: `⟦(a Bytes) (b Bytes)⟧ -> bool` (`pure`)
 - `bytes_starts_with`: `⟦(src Bytes) (offset i32) (prefix Bytes)⟧ -> bool` (`pure`)
@@ -64,6 +65,8 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `bytes_cmp`: `⟦(a Bytes) (b Bytes)⟧ -> i32` (`pure`; unsigned lexicographical comparison returning `-1`, `0`, or `1`)
 - `bytes_find_sub`: `⟦(src Bytes) (offset i32) (needle Bytes)⟧ -> i32` (`pure`; returns first index of `needle` at or after `offset`, or `-1`; empty needle returns clamped `offset` if `<= len(src)`)
 - `bytes_trim`: `⟦(src Bytes)⟧ -> Bytes` (`mem`; allocates a copy with leading and trailing ASCII whitespace removed)
+- `find_byte_in_range`: `⟦(src Bytes) (start i32) (end i32) (target i32)⟧ -> i32` (`pure`; scans clamped `[start, end)` for `target`, returning index or `-1`)
+- `trim_range_start`, `trim_range_end`: `⟦(src Bytes) (start i32) (end i32)⟧ -> i32` (`pure`; zero-alloc leading/trailing whitespace trim within clamped `[start, end)`)
 
 `std_num.ai` (imports `std_bytes.ai`):
 - `struct ParseRes`: `⟦(ok bool) (val i32) (next i32)⟧`
