@@ -166,7 +166,7 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
             })
         elif head == 'import':
             args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':path'])
-            path_str = args[':path'].value.decode('ascii')
+            path_str = args[':path'].value.decode('utf-8')
             res.append({
                 "kind": "import",
                 "name": path_str,
@@ -176,7 +176,7 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
                 "end": end_off,
                 "text": src[start_off:end_off],
             })
-        else:
+        elif head == 'test':
             args = comp.extract_labeled_args(form.items[1:], form.line, form.col, [':name', ':body', ':expect'])
             name = args[':name'].value
             calls = set()
@@ -191,6 +191,12 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
                 "end": end_off,
                 "text": src[start_off:end_off],
             })
+        else:
+            raise comp.CompileError(
+                "E_UNKNOWN_FORM",
+                f"Unknown top-level form '{head}' (expected import, const, struct, fn, or test)",
+                form.line, form.col,
+            )
     return res
 
 
@@ -315,6 +321,51 @@ def cmd_slice(path: str, sym_name: str):
     }, ensure_ascii=False, indent=2))
 
 
+
+
+def cmd_slice_many(path: str, sym_names: List[str]):
+    t0 = time.perf_counter()
+    items = collect_spans_with_imports(path)
+    fns_by_name = {it["name"]: it for it in items if it["kind"] == "fn"}
+    structs_by_name = {it["name"]: it for it in items if it["kind"] == "struct"}
+    consts_by_name = {it["name"]: it for it in items if it["kind"] == "const"}
+    tests_by_name = {it["name"]: it for it in items if it["kind"] == "test"}
+    import re as _re
+    slices = []
+    missing = []
+    for sym_name in sym_names:
+        target = fns_by_name.get(sym_name) or structs_by_name.get(sym_name) or consts_by_name.get(sym_name) or tests_by_name.get(sym_name)
+        if not target:
+            missing.append(sym_name)
+            continue
+        callee_sigs = [
+            {**{"name": fns_by_name[c]["name"], "params": fns_by_name[c]["params"],
+                "ret": fns_by_name[c]["ret"], "effects": fns_by_name[c]["effects"]},
+             **({"from": fns_by_name[c]["from"]} if "from" in fns_by_name[c] else {})}
+            for c in target.get("calls", []) if c in fns_by_name
+        ]
+        ref_structs = set(target.get("structs", []))
+        for tok in _re.findall(r'[A-Za-z_][A-Za-z0-9_]*', target.get("text", "")):
+            if tok in structs_by_name:
+                ref_structs.add(tok)
+        struct_defs = [
+            {**{"name": structs_by_name[s]["name"], "fields": structs_by_name[s]["fields"]},
+             **({"from": structs_by_name[s]["from"]} if "from" in structs_by_name[s] else {})}
+            for s in sorted(ref_structs) if s in structs_by_name
+        ]
+        slices.append({
+            "target": target["name"],
+            "kind": target["kind"],
+            "source": target["text"],
+            "callee_signatures": callee_sigs,
+            "struct_definitions": struct_defs,
+        })
+    ok = len(missing) == 0
+    print(json.dumps({"ok": ok, "slices": slices, "missing": missing, "elapsed_ms": _ms(t0)}, ensure_ascii=False, indent=2))
+    if not ok:
+        sys.exit(1)
+
+
 def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_tests: bool = True):
     t0 = time.perf_counter()
     if os.path.exists(path):
@@ -333,11 +384,15 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
         if len(snip_items) != 1 or snip_items[0]["name"] != sym_name:
             print(json.dumps({
                 "ok": False,
+                "committed": False,
+                "elapsed_ms": _ms(t0),
                 "error": {"code": "E_SNIPPET_MISMATCH",
                           "message": f"Snippet must define exactly one symbol named '{sym_name}'"}
-            }))
+            }, ensure_ascii=False))
             sys.exit(1)
     except comp.CompileError as e:
+        e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
@@ -487,27 +542,47 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
         sys.exit(1)
 
     with open(path, 'r', encoding='utf-8') as f:
-        new_src = f.read()
+        orig_src = f.read()
+
+    # Parse base file ONCE (O(N) total instead of O(N^2) re-parsing per manifest op)
+    try:
+        items = extract_top_level_spans(orig_src)
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
+
+    # Track ordered top-level form records and index by (kind, name) and name
+    form_list: List[Dict[str, Any]] = [
+        {"kind": it["kind"], "name": it["name"], "text": it["text"], "deleted": False}
+        for it in items
+    ]
+    by_key: Dict[tuple, int] = {(r["kind"], r["name"]): i for i, r in enumerate(form_list)}
 
     applied = []
     for idx, op in enumerate(ops):
         if not isinstance(op, dict) or "symbol" not in op:
-            print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} missing 'symbol'"}}, ensure_ascii=False))
             sys.exit(1)
         sym_name = op["symbol"]
         op_kind = op.get("kind")
         if op.get("delete"):
-            items = extract_top_level_spans(new_src)
-            matches = [it for it in items if it["name"] == sym_name and (op_kind is None or it["kind"] == op_kind)]
-            if not matches:
-                print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
+            match_idxs = [
+                i for i, r in enumerate(form_list)
+                if not r["deleted"] and r["name"] == sym_name and (op_kind is None or r["kind"] == op_kind)
+            ]
+            if not match_idxs:
+                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_NOT_FOUND", "message": f"Symbol '{sym_name}' not found"}}, ensure_ascii=False))
                 sys.exit(1)
-            if len(matches) > 1 and op_kind is None:
-                print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {[m['kind'] for m in matches]}; specify 'kind'"}}, ensure_ascii=False))
+            if len(match_idxs) > 1 and op_kind is None:
+                kinds = [form_list[i]["kind"] for i in match_idxs]
+                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_AMBIGUOUS_SYMBOL", "message": f"Multiple symbols named '{sym_name}': {kinds}; specify 'kind'"}}, ensure_ascii=False))
                 sys.exit(1)
-            it = matches[0]
-            new_src = (new_src[:it["start"]].rstrip() + "\n\n" + new_src[it["end"]:].lstrip()).strip() + "\n"
-            applied.append({"symbol": sym_name, "kind": it["kind"], "action": "deleted"})
+            rec = form_list[match_idxs[0]]
+            rec["deleted"] = True
+            by_key.pop((rec["kind"], rec["name"]), None)
+            applied.append({"symbol": sym_name, "kind": rec["kind"], "action": "deleted"})
             continue
 
         if "code" in op:
@@ -516,7 +591,7 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
             with open(op["file"], 'r', encoding='utf-8') as sf:
                 snippet = sf.read().strip()
         else:
-            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} ('{sym_name}') must provide 'code', 'file', or 'delete': true"}}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": f"Entry {idx} ('{sym_name}') must provide 'code', 'file', or 'delete': true"}}, ensure_ascii=False))
             sys.exit(1)
 
         try:
@@ -524,25 +599,26 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
             if len(snip_items) != 1:
                 raise ValueError(f"Snippet for '{sym_name}' must contain exactly 1 top-level form, found {len(snip_items)}")
             if snip_items[0]["name"] != sym_name:
-                print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_SYMBOL_MISMATCH", "message": f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'"}}, ensure_ascii=False))
+                print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_SYMBOL_MISMATCH", "message": f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'"}}, ensure_ascii=False))
                 sys.exit(1)
         except Exception as e:
-            print(json.dumps({"ok": False, "committed": False, "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
             sys.exit(1)
 
         snip_kind = snip_items[0]["kind"]
         if op_kind is not None and op_kind != snip_kind:
-            print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_KIND_MISMATCH", "message": f"Manifest kind '{op_kind}' does not match snippet kind '{snip_kind}'"}}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_KIND_MISMATCH", "message": f"Manifest kind '{op_kind}' does not match snippet kind '{snip_kind}'"}}, ensure_ascii=False))
             sys.exit(1)
-        existing = extract_top_level_spans(new_src)
-        matches = [it for it in existing if it["kind"] == snip_kind and it["name"] == sym_name]
-        if matches:
-            it = matches[0]
-            new_src = new_src[:it["start"]] + snippet + new_src[it["end"]:]
+        key = (snip_kind, sym_name)
+        if key in by_key:
+            form_list[by_key[key]]["text"] = snippet
             applied.append({"symbol": sym_name, "kind": snip_kind, "action": "updated"})
         else:
-            new_src = new_src.rstrip() + "\n\n" + snippet + "\n"
+            by_key[key] = len(form_list)
+            form_list.append({"kind": snip_kind, "name": sym_name, "text": snippet, "deleted": False})
             applied.append({"symbol": sym_name, "kind": snip_kind, "action": "inserted"})
+
+    new_src = "\n\n".join(r["text"] for r in form_list if not r["deleted"]) + "\n"
 
     try:
         t_c = time.perf_counter()
@@ -832,6 +908,9 @@ if __name__ == '__main__':
     elif cmd == 'slice':
         _require_args(sys.argv[2:], 2, 'slice <file.ai> <symbol>')
         cmd_slice(sys.argv[2], sys.argv[3])
+    elif cmd == 'slice-many':
+        _require_args(sys.argv[2:], 2, 'slice-many <file.ai> <sym1> [sym2 ...]')
+        cmd_slice_many(sys.argv[2], sys.argv[3:])
     elif cmd == 'upsert':
         args = [a for a in sys.argv[2:] if a != '--no-test']
         do_test = '--no-test' not in sys.argv[2:]

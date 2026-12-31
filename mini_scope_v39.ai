@@ -1,0 +1,993 @@
+⟨import :path b"std_bytes.ai"⟩
+
+⟨import :path b"std_num.ai"⟩
+
+⟨const :name ERR_OK :type i32 :val 0⟩
+
+⟨const :name ERR_PARSE :type i32 :val 1⟩
+
+⟨const :name ERR_DUP_BIND :type i32 :val 2⟩
+
+⟨const :name ERR_UNDEF_VAR :type i32 :val 3⟩
+
+⟨const :name ERR_NO_OUT :type i32 :val 4⟩
+
+⟨const :name EK_INT :type i32 :val 1⟩
+
+⟨const :name EK_VAR :type i32 :val 2⟩
+
+⟨const :name EK_ADD :type i32 :val 3⟩
+
+⟨const :name EK_SUB :type i32 :val 4⟩
+
+⟨const :name EK_MUL :type i32 :val 5⟩
+
+⟨const :name SK_LET :type i32 :val 1⟩
+
+⟨const :name SK_OUT :type i32 :val 2⟩
+
+⟨struct :name ExprNode :fields ⟦(kind i32) (val i32) (name_start i32) (name_end i32) (left i32) (right i32)⟧⟩
+
+⟨struct :name StmtNode :fields ⟦(kind i32) (name_start i32) (name_end i32) (expr_idx i32)⟧⟩
+
+⟨struct :name ParserState :fields ⟦(src Bytes) (pos i32) (ok bool) (err_code i32) (exprs List<ExprNode>) (stmts List<StmtNode>)⟧⟩
+
+⟨struct :name ScopeName :fields ⟦(start i32) (end i32) (depth i32) (used bool)⟧⟩
+
+⟨struct :name EnvEntry :fields ⟦(start i32) (end i32) (val i32) (depth i32)⟧⟩
+
+⟨struct :name RunResult :fields ⟦(ok bool) (err_code i32) (value i32) (fold_count i32) (dead_count i32) (simp_count i32)⟧⟩
+
+⟨fn :name range_eq :params ⟦(src Bytes) (s1 i32) (e1 i32) (s2 i32) (e2 i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name len1 :type i32 :val ⟨- e1 s1⟩⟩
+  ⟨let :name len2 :type i32 :val ⟨- e2 s2⟩⟩
+  ⟨when :cond ⟨≠ len1 len2⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i len1⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨bytes_get :buf src :idx ⟨+ s1 i⟩⟩ ⟨bytes_get :buf src :idx ⟨+ s2 i⟩⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name set_parse_err :params ⟦(p ParserState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨set :val p :field ok :to false⟩
+  ⟨set :val p :field err_code :to ERR_PARSE⟩
+  -1
+⦄⟩
+
+⟨fn :name push_expr :params ⟦(p ParserState) (kind i32) (val i32) (ns i32) (ne i32) (left i32) (right i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list exprs⟩⟩
+  ⟨list_push :list exprs :val ⟨new :type ExprNode :fields ⟦:kind kind :val val :name_start ns :name_end ne :left left :right right⟧⟩⟩
+  idx
+⦄⟩
+
+⟨fn :name push_stmt :params ⟦(p ParserState) (kind i32) (ns i32) (ne i32) (expr_idx i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name stmts :type List<StmtNode> :val ⟨get :val p :field stmts⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list stmts⟩⟩
+  ⟨list_push :list stmts :val ⟨new :type StmtNode :fields ⟦:kind kind :name_start ns :name_end ne :expr_idx expr_idx⟧⟩⟩
+  idx
+⦄⟩
+
+⟨fn :name parse_primary :params ⟦(p ParserState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val p :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+  ⟨set :val p :field pos :to pos⟩
+  ⟨when :cond ⟨≥ pos n⟩ :then ⟨return :val ⟨call :fn set_parse_err :args ⟦:p p⟧⟩⟩⟩
+  ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx pos⟩⟩
+  ⟨when :cond ⟨≡ ch '('⟩ :then ⦃
+    ⟨set :val p :field pos :to ⟨+ pos 1⟩⟩
+    ⟨let :name inner :type i32 :val ⟨call :fn parse_add :args ⟦:p p⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+    ⟨let :name close_pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨if :cond ⟨∧ ⟨< close_pos n⟩ ⟨≡ ⟨bytes_get :buf src :idx close_pos⟩ ')'⟩⟩
+      :then ⦃
+        ⟨set :val p :field pos :to ⟨+ close_pos 1⟩⟩
+        ⟨return :val inner⟩
+      ⦄
+      :else ⟨return :val ⟨call :fn set_parse_err :args ⟦:p p⟧⟩⟩⟩
+  ⦄⟩
+  ⟨let :name is_neg_num :type bool :val ⟨∧ ⟨≡ ch '-'⟩ ⟨∧ ⟨< ⟨+ pos 1⟩ n⟩ ⟨call :fn is_digit :args ⟦:ch ⟨bytes_get :buf src :idx ⟨+ pos 1⟩⟩⟧⟩⟩⟩⟩
+  ⟨when :cond ⟨∨ ⟨call :fn is_digit :args ⟦:ch ch⟧⟩ is_neg_num⟩ :then ⦃
+    ⟨let :name nr :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset pos⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val nr :field ok⟩⟩ :then ⟨return :val ⟨call :fn set_parse_err :args ⟦:p p⟧⟩⟩⟩
+    ⟨set :val p :field pos :to ⟨get :val nr :field next⟩⟩
+    ⟨return :val ⟨call :fn push_expr :args ⟦:p p :kind EK_INT :val ⟨get :val nr :field val⟩ :ns 0 :ne 0 :left -1 :right -1⟧⟩⟩
+  ⦄⟩
+  ⟨let :name id_end :type i32 :val ⟨call :fn scan_ident_end :args ⟦:src src :offset pos⟧⟩⟩
+  ⟨when :cond ⟨> id_end pos⟩ :then ⦃
+    ⟨set :val p :field pos :to id_end⟩
+    ⟨return :val ⟨call :fn push_expr :args ⟦:p p :kind EK_VAR :val 0 :ns pos :ne id_end :left -1 :right -1⟧⟩⟩
+  ⦄⟩
+  ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+⦄⟩
+
+⟨fn :name parse_mul :params ⟦(p ParserState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name lhs :type i32 :val ⟨call :fn parse_primary :args ⟦:p p⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val p :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨set :val p :field pos :to pos⟩
+    ⟨if :cond ⟨∧ ⟨< pos n⟩ ⟨≡ ⟨bytes_get :buf src :idx pos⟩ '*'⟩⟩
+      :then ⦃
+        ⟨set :val p :field pos :to ⟨+ pos 1⟩⟩
+        ⟨let :name rhs :type i32 :val ⟨call :fn parse_primary :args ⟦:p p⟧⟩⟩
+        ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+        ⟨≔ :var lhs :val ⟨call :fn push_expr :args ⟦:p p :kind EK_MUL :val 0 :ns 0 :ne 0 :left lhs :right rhs⟧⟩⟩
+      ⦄
+      :else ⟨≔ :var done :val true⟩⟩
+  ⦄⟩
+  lhs
+⦄⟩
+
+⟨fn :name parse_add :params ⟦(p ParserState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name lhs :type i32 :val ⟨call :fn parse_mul :args ⟦:p p⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name src :type Bytes :val ⟨get :val p :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨¬ done⟩ :body ⦃
+    ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨set :val p :field pos :to pos⟩
+    ⟨if :cond ⟨< pos n⟩
+      :then ⦃
+        ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx pos⟩⟩
+        ⟨cond :cases ⟦
+          (⟨≡ ch '+'⟩ ⦃
+            ⟨set :val p :field pos :to ⟨+ pos 1⟩⟩
+            ⟨let :name rhs :type i32 :val ⟨call :fn parse_mul :args ⟦:p p⟧⟩⟩
+            ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+            ⟨≔ :var lhs :val ⟨call :fn push_expr :args ⟦:p p :kind EK_ADD :val 0 :ns 0 :ne 0 :left lhs :right rhs⟧⟩⟩
+          ⦄)
+          (⟨≡ ch '-'⟩ ⦃
+            ⟨set :val p :field pos :to ⟨+ pos 1⟩⟩
+            ⟨let :name rhs :type i32 :val ⟨call :fn parse_mul :args ⟦:p p⟧⟩⟩
+            ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val -1⟩⟩
+            ⟨≔ :var lhs :val ⟨call :fn push_expr :args ⟦:p p :kind EK_SUB :val 0 :ns 0 :ne 0 :left lhs :right rhs⟧⟩⟩
+          ⦄)
+        ⟧ :else ⟨≔ :var done :val true⟩⟩
+      ⦄
+      :else ⟨≔ :var done :val true⟩⟩
+  ⦄⟩
+  lhs
+⦄⟩
+
+⟨fn :name parse_stmt :params ⟦(p ParserState)⟧ :ret bool :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val ⟨get :val p :field src⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+  ⟨set :val p :field pos :to pos⟩
+  ⟨when :cond ⟨∧ ⟨< pos n⟩ ⟨≡ ⟨bytes_get :buf src :idx pos⟩ '{'⟩⟩ :then ⦃
+    ⟨set :val p :field pos :to ⟨+ pos 1⟩⟩
+    ⟨call :fn push_stmt :args ⟦:p p :kind SK_BLOCK_ENTER :ns 0 :ne 0 :expr_idx -1⟧⟩
+    ⟨let :name done :type bool :val false⟩
+    ⟨while :cond ⟨∧ ⟨get :val p :field ok⟩ ⟨¬ done⟩⟩ :body ⦃
+      ⟨let :name cur :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+      ⟨set :val p :field pos :to cur⟩
+      ⟨when :cond ⟨≥ cur n⟩ :then ⦃
+        ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+        ⟨return :val false⟩
+      ⦄⟩
+      ⟨if :cond ⟨≡ ⟨bytes_get :buf src :idx cur⟩ '}'⟩
+        :then ⦃
+          ⟨set :val p :field pos :to ⟨+ cur 1⟩⟩
+          ⟨call :fn push_stmt :args ⟦:p p :kind SK_BLOCK_EXIT :ns 0 :ne 0 :expr_idx -1⟧⟩
+          ⟨≔ :var done :val true⟩
+        ⦄
+        :else ⦃
+          ⟨let :name ok_inner :type bool :val ⟨call :fn parse_stmt :args ⟦:p p⟧⟩⟩
+          ⟨when :cond ⟨¬ ok_inner⟩ :then ⟨return :val false⟩⟩
+        ⦄⟩
+    ⦄⟩
+    ⟨return :val true⟩
+  ⦄⟩
+  ⟨let :name after_let :type i32 :val ⟨call :fn skip_ident_keyword :args ⟦:src src :offset pos :kw b"let"⟧⟩⟩
+  ⟨when :cond ⟨≥ after_let 0⟩ :then ⦃
+    ⟨let :name id_start :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset after_let⟧⟩⟩
+    ⟨let :name id_end :type i32 :val ⟨call :fn scan_ident_end :args ⟦:src src :offset id_start⟧⟩⟩
+    ⟨when :cond ⟨≤ id_end id_start⟩ :then ⦃
+      ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+      ⟨return :val false⟩
+    ⦄⟩
+    ⟨let :name eq_pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset id_end⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨≥ eq_pos n⟩ ⟨≠ ⟨bytes_get :buf src :idx eq_pos⟩ '='⟩⟩ :then ⦃
+      ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+      ⟨return :val false⟩
+    ⦄⟩
+    ⟨set :val p :field pos :to ⟨+ eq_pos 1⟩⟩
+    ⟨let :name e_idx :type i32 :val ⟨call :fn parse_add :args ⟦:p p⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name semi_pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨≥ semi_pos n⟩ ⟨≠ ⟨bytes_get :buf src :idx semi_pos⟩ ';'⟩⟩ :then ⦃
+      ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+      ⟨return :val false⟩
+    ⦄⟩
+    ⟨set :val p :field pos :to ⟨+ semi_pos 1⟩⟩
+    ⟨call :fn push_stmt :args ⟦:p p :kind SK_LET :ns id_start :ne id_end :expr_idx e_idx⟧⟩
+    ⟨return :val true⟩
+  ⦄⟩
+  ⟨let :name after_out :type i32 :val ⟨call :fn skip_ident_keyword :args ⟦:src src :offset pos :kw b"out"⟧⟩⟩
+  ⟨when :cond ⟨≥ after_out 0⟩ :then ⦃
+    ⟨set :val p :field pos :to after_out⟩
+    ⟨let :name e_idx :type i32 :val ⟨call :fn parse_add :args ⟦:p p⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨let :name semi_pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨≥ semi_pos n⟩ ⟨≠ ⟨bytes_get :buf src :idx semi_pos⟩ ';'⟩⟩ :then ⦃
+      ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+      ⟨return :val false⟩
+    ⦄⟩
+    ⟨set :val p :field pos :to ⟨+ semi_pos 1⟩⟩
+    ⟨call :fn push_stmt :args ⟦:p p :kind SK_OUT :ns 0 :ne 0 :expr_idx e_idx⟧⟩
+    ⟨return :val true⟩
+  ⦄⟩
+  ⟨call :fn set_parse_err :args ⟦:p p⟧⟩
+  false
+⦄⟩
+
+⟨fn :name parse_program :params ⟦(src Bytes)⟧ :ret ParserState :effects mem :body ⦃
+  ⟨let :name p :type ParserState :val ⟨new :type ParserState :fields ⟦
+    :src src
+    :pos 0
+    :ok true
+    :err_code ERR_OK
+    :exprs ⟨list_new :elem ExprNode :cap 16⟩
+    :stmts ⟨list_new :elem StmtNode :cap 8⟩
+  ⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨∧ ⟨get :val p :field ok⟩ ⟨¬ done⟩⟩ :body ⦃
+    ⟨let :name pos :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val p :field pos⟩⟧⟩⟩
+    ⟨set :val p :field pos :to pos⟩
+    ⟨if :cond ⟨≥ pos n⟩
+      :then ⟨≔ :var done :val true⟩
+      :else ⦃
+        ⟨let :name ok_stmt :type bool :val ⟨call :fn parse_stmt :args ⟦:p p⟧⟩⟩
+        ⟨when :cond ⟨¬ ok_stmt⟩ :then ⟨≔ :var done :val true⟩⟩
+      ⦄⟩
+  ⦄⟩
+  p
+⦄⟩
+
+⟨fn :name scope_has :params ⟦(src Bytes) (scope List<ScopeName>) (ns i32) (ne i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name count :type i32 :val ⟨list_len :list scope⟩⟩
+  ⟨while :cond ⟨< i count⟩ :body ⦃
+    ⟨let :name item :type ScopeName :val ⟨list_get :list scope :idx i⟩⟩
+    ⟨when :cond ⟨call :fn range_eq :args ⟦:src src :s1 ⟨get :val item :field start⟩ :e1 ⟨get :val item :field end⟩ :s2 ns :e2 ne⟧⟩ :then ⟨return :val true⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨fn :name check_expr :params ⟦(src Bytes) (exprs List<ExprNode>) (scope List<ScopeName>) (idx i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name node :type ExprNode :val ⟨list_get :list exprs :idx idx⟩⟩
+  ⟨let :name kind :type i32 :val ⟨get :val node :field kind⟩⟩
+  ⟨when :cond ⟨≡ kind EK_INT⟩ :then ⟨return :val ERR_OK⟩⟩
+  ⟨when :cond ⟨≡ kind EK_VAR⟩ :then ⦃
+    ⟨if :cond ⟨call :fn scope_mark_used :args ⟦:src src :scope scope :ns ⟨get :val node :field name_start⟩ :ne ⟨get :val node :field name_end⟩⟧⟩
+      :then ⟨return :val ERR_OK⟩
+      :else ⟨return :val ERR_UNDEF_VAR⟩⟩
+  ⦄⟩
+  ⟨let :name l_err :type i32 :val ⟨call :fn check_expr :args ⟦:src src :exprs exprs :scope scope :idx ⟨get :val node :field left⟩⟧⟩⟩
+  ⟨when :cond ⟨≠ l_err ERR_OK⟩ :then ⟨return :val l_err⟩⟩
+  ⟨call :fn check_expr :args ⟦:src src :exprs exprs :scope scope :idx ⟨get :val node :field right⟩⟧⟩
+⦄⟩
+
+⟨fn :name check_program :params ⟦(p ParserState)⟧ :ret i32 :effects mem :body ⦃
+  ⟨get :val ⟨call :fn check_program_res :args ⟦:p p⟧⟩ :field err_code⟩
+⦄⟩
+
+⟨fn :name fold_expr :params ⟦(exprs List<ExprNode>) (idx i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name node :type ExprNode :val ⟨list_get :list exprs :idx idx⟩⟩
+  ⟨let :name kind :type i32 :val ⟨get :val node :field kind⟩⟩
+  ⟨when :cond ⟨∨ ⟨≡ kind EK_INT⟩ ⟨≡ kind EK_VAR⟩⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name l_idx :type i32 :val ⟨get :val node :field left⟩⟩
+  ⟨let :name r_idx :type i32 :val ⟨get :val node :field right⟩⟩
+  ⟨let :name f_left :type i32 :val ⟨call :fn fold_expr :args ⟦:exprs exprs :idx l_idx⟧⟩⟩
+  ⟨let :name f_right :type i32 :val ⟨call :fn fold_expr :args ⟦:exprs exprs :idx r_idx⟧⟩⟩
+  ⟨let :name total :type i32 :val ⟨+ f_left f_right⟩⟩
+  ⟨let :name l_node :type ExprNode :val ⟨list_get :list exprs :idx l_idx⟩⟩
+  ⟨let :name r_node :type ExprNode :val ⟨list_get :list exprs :idx r_idx⟩⟩
+  ⟨when :cond ⟨∧ ⟨≡ ⟨get :val l_node :field kind⟩ EK_INT⟩ ⟨≡ ⟨get :val r_node :field kind⟩ EK_INT⟩⟩ :then ⦃
+    ⟨let :name lv :type i32 :val ⟨get :val l_node :field val⟩⟩
+    ⟨let :name rv :type i32 :val ⟨get :val r_node :field val⟩⟩
+    ⟨let :name folded :type i32 :val ⟨match :val kind :cases ⟦
+      (EK_ADD ⟨+ lv rv⟩)
+      (EK_SUB ⟨- lv rv⟩)
+      (EK_MUL ⟨* lv rv⟩)
+    ⟧ :else 0⟩⟩
+    ⟨set :val node :field kind :to EK_INT⟩
+    ⟨set :val node :field val :to folded⟩
+    ⟨set :val node :field left :to -1⟩
+    ⟨set :val node :field right :to -1⟩
+    ⟨return :val ⟨+ total 1⟩⟩
+  ⦄⟩
+  total
+⦄⟩
+
+⟨fn :name env_get :params ⟦(src Bytes) (env List<EnvEntry>) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list env⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name entry :type EnvEntry :val ⟨list_get :list env :idx i⟩⟩
+    ⟨when :cond ⟨call :fn range_eq :args ⟦:src src :s1 ⟨get :val entry :field start⟩ :e1 ⟨get :val entry :field end⟩ :s2 ns :e2 ne⟧⟩ :then ⟨return :val ⟨get :val entry :field val⟩⟩⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  0
+⦄⟩
+
+⟨fn :name eval_expr :params ⟦(src Bytes) (exprs List<ExprNode>) (env List<EnvEntry>) (idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name node :type ExprNode :val ⟨list_get :list exprs :idx idx⟩⟩
+  ⟨let :name kind :type i32 :val ⟨get :val node :field kind⟩⟩
+  ⟨when :cond ⟨≡ kind EK_INT⟩ :then ⟨return :val ⟨get :val node :field val⟩⟩⟩
+  ⟨when :cond ⟨≡ kind EK_VAR⟩ :then ⟨return :val ⟨call :fn env_get :args ⟦:src src :env env :ns ⟨get :val node :field name_start⟩ :ne ⟨get :val node :field name_end⟩⟧⟩⟩⟩
+  ⟨let :name lv :type i32 :val ⟨call :fn eval_expr :args ⟦:src src :exprs exprs :env env :idx ⟨get :val node :field left⟩⟧⟩⟩
+  ⟨let :name rv :type i32 :val ⟨call :fn eval_expr :args ⟦:src src :exprs exprs :env env :idx ⟨get :val node :field right⟩⟧⟩⟩
+  ⟨match :val kind :cases ⟦
+    (EK_ADD ⟨+ lv rv⟩)
+    (EK_SUB ⟨- lv rv⟩)
+    (EK_MUL ⟨* lv rv⟩)
+  ⟧ :else 0⟩
+⦄⟩
+
+⟨fn :name run_program :params ⟦(src Bytes)⟧ :ret RunResult :effects mem :body ⦃
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src src⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val ⟨new :type RunResult :fields ⟦:ok false :err_code ⟨get :val p :field err_code⟩ :value 0 :fold_count 0 :dead_count 0 :simp_count 0⟧⟩⟩⟩
+  ⟨let :name chk :type CheckResult :val ⟨call :fn check_program_res :args ⟦:p p⟧⟩⟩
+  ⟨when :cond ⟨≠ ⟨get :val chk :field err_code⟩ ERR_OK⟩ :then ⟨return :val ⟨new :type RunResult :fields ⟦:ok false :err_code ⟨get :val chk :field err_code⟩ :value 0 :fold_count 0 :dead_count ⟨get :val chk :field dead_count⟩ :simp_count 0⟧⟩⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name stmts :type List<StmtNode> :val ⟨get :val p :field stmts⟩⟩
+  ⟨let :name env :type List<EnvEntry> :val ⟨list_new :elem EnvEntry :cap 16⟩⟩
+  ⟨let :name depth :type i32 :val 0⟩
+  ⟨let :name folds :type i32 :val 0⟩
+  ⟨let :name simps :type i32 :val 0⟩
+  ⟨let :name has_out :type bool :val false⟩
+  ⟨let :name out_val :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name count :type i32 :val ⟨list_len :list stmts⟩⟩
+  ⟨while :cond ⟨< i count⟩ :body ⦃
+    ⟨let :name st :type StmtNode :val ⟨list_get :list stmts :idx i⟩⟩
+    ⟨let :name kind :type i32 :val ⟨get :val st :field kind⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ kind SK_BLOCK_ENTER⟩ ⟨≔ :var depth :val ⟨+ depth 1⟩⟩)
+      (⟨≡ kind SK_BLOCK_EXIT⟩ ⦃
+        ⟨call :fn pop_env_depth :args ⟦:env env :depth depth⟧⟩
+        ⟨≔ :var depth :val ⟨- depth 1⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨let :name e_idx :type i32 :val ⟨get :val st :field expr_idx⟩⟩
+      ⟨≔ :var folds :val ⟨+ folds ⟨call :fn fold_expr :args ⟦:exprs exprs :idx e_idx⟧⟩⟩⟩
+      ⟨≔ :var simps :val ⟨+ simps ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx e_idx⟧⟩⟩⟩
+      ⟨let :name val :type i32 :val ⟨call :fn eval_expr :args ⟦:src src :exprs exprs :env env :idx e_idx⟧⟩⟩
+      ⟨if :cond ⟨≡ kind SK_LET⟩
+        :then ⟨list_push :list env :val ⟨new :type EnvEntry :fields ⟦:start ⟨get :val st :field name_start⟩ :end ⟨get :val st :field name_end⟩ :val val :depth depth⟧⟩⟩
+        :else ⦃
+          ⟨≔ :var has_out :val true⟩
+          ⟨≔ :var out_val :val val⟩
+        ⦄⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨if :cond has_out
+    :then ⟨new :type RunResult :fields ⟦:ok true :err_code ERR_OK :value out_val :fold_count folds :dead_count ⟨get :val chk :field dead_count⟩ :simp_count simps⟧⟩
+    :else ⟨new :type RunResult :fields ⟦:ok false :err_code ERR_NO_OUT :value 0 :fold_count folds :dead_count ⟨get :val chk :field dead_count⟩ :simp_count simps⟧⟩⟩
+⦄⟩
+
+⟨test :name test_simple_out :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"out 42;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field value⟩ 42⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_multi_let_and_last_out_wins :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 2 + 3; let y = x * 4; out x; out y + 1;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field value⟩ 21⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_precedence_and_parens :body ⦃
+  ⟨let :name r1 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"out 2 + 3 * 4;"⟧⟩⟩
+  ⟨let :name r2 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"out (2 + 3) * 4;"⟧⟩⟩
+  ⟨let :name r3 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"out 10 - 3 - 2;"⟧⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val r1 :field ok⟩ ⟨≡ ⟨get :val r1 :field value⟩ 14⟩⟩
+    ⟨∧ ⟨get :val r2 :field ok⟩ ⟨≡ ⟨get :val r2 :field value⟩ 20⟩⟩
+    ⟨∧ ⟨get :val r3 :field ok⟩ ⟨≡ ⟨get :val r3 :field value⟩ 5⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_negative_literals :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let a = -5; let b = a + -3; out b * -2;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field value⟩ 16⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_whitespace_variations :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"  \t\n let \r\n alpha  = \n ( 10 - 2 ) * 3 ; \n\t out \t alpha + 1 ; \n "⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field value⟩ 25⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_duplicate_binding_error :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; let x = 2; out x;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_DUP_BIND⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_undefined_variable_error :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = y + 1; out x;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_UNDEF_VAR⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_self_ref_before_bound :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = x + 1; out x;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_UNDEF_VAR⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_missing_out_error :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 5; let y = x * 2;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_NO_OUT⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_empty_input_no_out :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"   \n\t  "⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_NO_OUT⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_parse_error_missing_semi :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1 out x;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_PARSE⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_parse_error_bad_paren :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"out (1 + 2;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_PARSE⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_parse_error_unknown_stmt :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"print 42;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_PARSE⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_constant_folding_ast_mutation :body ⦃
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src b"let x = 2 + 3 * 4; out x + (1 + 1);"⟧⟩⟩
+  ⟨let :name stmts :type List<StmtNode> :val ⟨get :val p :field stmts⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name st0 :type StmtNode :val ⟨list_get :list stmts :idx 0⟩⟩
+  ⟨let :name st1 :type StmtNode :val ⟨list_get :list stmts :idx 1⟩⟩
+  ⟨let :name e0_idx :type i32 :val ⟨get :val st0 :field expr_idx⟩⟩
+  ⟨let :name e1_idx :type i32 :val ⟨get :val st1 :field expr_idx⟩⟩
+  ⟨let :name f0 :type i32 :val ⟨call :fn fold_expr :args ⟦:exprs exprs :idx e0_idx⟧⟩⟩
+  ⟨let :name f1 :type i32 :val ⟨call :fn fold_expr :args ⟦:exprs exprs :idx e1_idx⟧⟩⟩
+  ⟨let :name e0 :type ExprNode :val ⟨list_get :list exprs :idx e0_idx⟩⟩
+  ⟨let :name e1 :type ExprNode :val ⟨list_get :list exprs :idx e1_idx⟩⟩
+  ⟨let :name e1_rhs :type ExprNode :val ⟨list_get :list exprs :idx ⟨get :val e1 :field right⟩⟩⟩
+  ⟨∧
+    ⟨∧ ⟨≡ f0 2⟩ ⟨∧ ⟨≡ ⟨get :val e0 :field kind⟩ EK_INT⟩ ⟨≡ ⟨get :val e0 :field val⟩ 14⟩⟩⟩
+    ⟨∧ ⟨≡ f1 1⟩ ⟨∧ ⟨≡ ⟨get :val e1 :field kind⟩ EK_ADD⟩ ⟨∧ ⟨≡ ⟨get :val e1_rhs :field kind⟩ EK_INT⟩ ⟨≡ ⟨get :val e1_rhs :field val⟩ 2⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_keyword_prefix_ident :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let letter = 7; let output = letter + 3; out output;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨≡ ⟨get :val r :field value⟩ 10⟩⟩
+⦄ :expect true⟩
+
+⟨const :name SK_BLOCK_ENTER :type i32 :val 3⟩
+
+⟨const :name SK_BLOCK_EXIT :type i32 :val 4⟩
+
+⟨struct :name CheckResult :fields ⟦(err_code i32) (dead_count i32)⟧⟩
+
+⟨fn :name scope_has_in_depth :params ⟦(src Bytes) (scope List<ScopeName>) (ns i32) (ne i32) (depth i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list scope⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name item :type ScopeName :val ⟨list_get :list scope :idx i⟩⟩
+    ⟨when :cond ⟨< ⟨get :val item :field depth⟩ depth⟩ :then ⟨return :val false⟩⟩
+    ⟨when :cond ⟨call :fn range_eq :args ⟦:src src :s1 ⟨get :val item :field start⟩ :e1 ⟨get :val item :field end⟩ :s2 ns :e2 ne⟧⟩ :then ⟨return :val true⟩⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨fn :name scope_mark_used :params ⟦(src Bytes) (scope List<ScopeName>) (ns i32) (ne i32)⟧ :ret bool :effects mem :body ⦃
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list scope⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name item :type ScopeName :val ⟨list_get :list scope :idx i⟩⟩
+    ⟨when :cond ⟨call :fn range_eq :args ⟦:src src :s1 ⟨get :val item :field start⟩ :e1 ⟨get :val item :field end⟩ :s2 ns :e2 ne⟧⟩ :then ⦃
+      ⟨set :val item :field used :to true⟩
+      ⟨return :val true⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨fn :name pop_scope_depth :params ⟦(scope List<ScopeName>) (depth i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name dead :type i32 :val 0⟩
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨∧ ⟨> ⟨list_len :list scope⟩ 0⟩ ⟨¬ done⟩⟩ :body ⦃
+    ⟨let :name top :type ScopeName :val ⟨list_get :list scope :idx ⟨- ⟨list_len :list scope⟩ 1⟩⟩⟩
+    ⟨if :cond ⟨≡ ⟨get :val top :field depth⟩ depth⟩
+      :then ⦃
+        ⟨list_pop :list scope⟩
+        ⟨when :cond ⟨¬ ⟨get :val top :field used⟩⟩ :then ⟨≔ :var dead :val ⟨+ dead 1⟩⟩⟩
+      ⦄
+      :else ⟨≔ :var done :val true⟩⟩
+  ⦄⟩
+  dead
+⦄⟩
+
+⟨fn :name check_program_res :params ⟦(p ParserState)⟧ :ret CheckResult :effects mem :body ⦃
+  ⟨let :name src :type Bytes :val ⟨get :val p :field src⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name stmts :type List<StmtNode> :val ⟨get :val p :field stmts⟩⟩
+  ⟨let :name scope :type List<ScopeName> :val ⟨list_new :elem ScopeName :cap 16⟩⟩
+  ⟨let :name depth :type i32 :val 0⟩
+  ⟨let :name dead :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name count :type i32 :val ⟨list_len :list stmts⟩⟩
+  ⟨while :cond ⟨< i count⟩ :body ⦃
+    ⟨let :name st :type StmtNode :val ⟨list_get :list stmts :idx i⟩⟩
+    ⟨let :name kind :type i32 :val ⟨get :val st :field kind⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ kind SK_BLOCK_ENTER⟩ ⟨≔ :var depth :val ⟨+ depth 1⟩⟩)
+      (⟨≡ kind SK_BLOCK_EXIT⟩ ⦃
+        ⟨≔ :var dead :val ⟨+ dead ⟨call :fn pop_scope_depth :args ⟦:scope scope :depth depth⟧⟩⟩⟩
+        ⟨≔ :var depth :val ⟨- depth 1⟩⟩
+      ⦄)
+      (⟨≡ kind SK_LET⟩ ⦃
+        ⟨let :name ns :type i32 :val ⟨get :val st :field name_start⟩⟩
+        ⟨let :name ne :type i32 :val ⟨get :val st :field name_end⟩⟩
+        ⟨when :cond ⟨call :fn scope_has_in_depth :args ⟦:src src :scope scope :ns ns :ne ne :depth depth⟧⟩ :then ⟨return :val ⟨new :type CheckResult :fields ⟦:err_code ERR_DUP_BIND :dead_count dead⟧⟩⟩⟩
+        ⟨let :name err :type i32 :val ⟨call :fn check_expr :args ⟦:src src :exprs exprs :scope scope :idx ⟨get :val st :field expr_idx⟩⟧⟩⟩
+        ⟨when :cond ⟨≠ err ERR_OK⟩ :then ⟨return :val ⟨new :type CheckResult :fields ⟦:err_code err :dead_count dead⟧⟩⟩⟩
+        ⟨list_push :list scope :val ⟨new :type ScopeName :fields ⟦:start ns :end ne :depth depth :used false⟧⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨let :name err :type i32 :val ⟨call :fn check_expr :args ⟦:src src :exprs exprs :scope scope :idx ⟨get :val st :field expr_idx⟩⟧⟩⟩
+      ⟨when :cond ⟨≠ err ERR_OK⟩ :then ⟨return :val ⟨new :type CheckResult :fields ⟦:err_code err :dead_count dead⟧⟩⟩⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨≔ :var dead :val ⟨+ dead ⟨call :fn pop_scope_depth :args ⟦:scope scope :depth 0⟧⟩⟩⟩
+  ⟨new :type CheckResult :fields ⟦:err_code ERR_OK :dead_count dead⟧⟩
+⦄⟩
+
+⟨fn :name pop_env_depth :params ⟦(env List<EnvEntry>) (depth i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨∧ ⟨> ⟨list_len :list env⟩ 0⟩ ⟨¬ done⟩⟩ :body ⦃
+    ⟨let :name top :type EnvEntry :val ⟨list_get :list env :idx ⟨- ⟨list_len :list env⟩ 1⟩⟩⟩
+    ⟨if :cond ⟨≡ ⟨get :val top :field depth⟩ depth⟩
+      :then ⦃
+        ⟨list_pop :list env⟩
+        unit
+      ⦄
+      :else ⟨≔ :var done :val true⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨test :name test_nested_shadowing :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 10; { let x = 20; { let x = 30; out x; } out x; } out x;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 10⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 0⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_nested_inner_out_wins :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; { let y = 2; out x + y; }"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 3⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 0⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dup_binding_in_nested_block :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; { let x = 2; let x = 3; out x; }"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_DUP_BIND⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_block_local_leak_error :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"{ let y = 42; } out y;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_UNDEF_VAR⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_unclosed_block_parse_error :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; { let y = 2; out y;"⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val r :field ok⟩⟩ ⟨≡ ⟨get :val r :field err_code⟩ ERR_PARSE⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dead_binding_count_unused :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let a = 1; let b = 2; out a;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 1⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 1⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dead_binding_shadowed_outer :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; { let x = 2; out x; }"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 2⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 1⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dead_binding_outer_live_after_shadow :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 1; { let x = 2; let z = 9; out x; } out x;"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 1⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 1⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dead_binding_shadow_rhs_reads_outer :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 5; { let x = x + 1; out x; }"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 6⟩ ⟨≡ ⟨get :val r :field dead_count⟩ 0⟩⟩⟩
+⦄ :expect true⟩
+
+⟨fn :name copy_expr_node :params ⟦(dst ExprNode) (src_node ExprNode)⟧ :ret Unit :effects mem :body ⦃
+  ⟨set :val dst :field kind :to ⟨get :val src_node :field kind⟩⟩
+  ⟨set :val dst :field val :to ⟨get :val src_node :field val⟩⟩
+  ⟨set :val dst :field name_start :to ⟨get :val src_node :field name_start⟩⟩
+  ⟨set :val dst :field name_end :to ⟨get :val src_node :field name_end⟩⟩
+  ⟨set :val dst :field left :to ⟨get :val src_node :field left⟩⟩
+  ⟨set :val dst :field right :to ⟨get :val src_node :field right⟩⟩
+  unit
+⦄⟩
+
+⟨fn :name simplify_expr :params ⟦(exprs List<ExprNode>) (idx i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name node :type ExprNode :val ⟨list_get :list exprs :idx idx⟩⟩
+  ⟨let :name kind :type i32 :val ⟨get :val node :field kind⟩⟩
+  ⟨when :cond ⟨∨ ⟨≡ kind EK_INT⟩ ⟨≡ kind EK_VAR⟩⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name l_idx :type i32 :val ⟨get :val node :field left⟩⟩
+  ⟨let :name r_idx :type i32 :val ⟨get :val node :field right⟩⟩
+  ⟨let :name s_left :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx l_idx⟧⟩⟩
+  ⟨let :name s_right :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx r_idx⟧⟩⟩
+  ⟨let :name total :type i32 :val ⟨+ s_left s_right⟩⟩
+  ⟨let :name l_node :type ExprNode :val ⟨list_get :list exprs :idx l_idx⟩⟩
+  ⟨let :name r_node :type ExprNode :val ⟨list_get :list exprs :idx r_idx⟩⟩
+  ⟨let :name l_is_int :type bool :val ⟨≡ ⟨get :val l_node :field kind⟩ EK_INT⟩⟩
+  ⟨let :name r_is_int :type bool :val ⟨≡ ⟨get :val r_node :field kind⟩ EK_INT⟩⟩
+  ⟨let :name lv :type i32 :val ⟨get :val l_node :field val⟩⟩
+  ⟨let :name rv :type i32 :val ⟨get :val r_node :field val⟩⟩
+  ⟨when :cond ⟨≡ kind EK_ADD⟩ :then ⦃
+    ⟨when :cond ⟨∧ r_is_int ⟨≡ rv 0⟩⟩ :then ⦃
+      ⟨call :fn copy_expr_node :args ⟦:dst node :src_node l_node⟧⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+    ⟨when :cond ⟨∧ l_is_int ⟨≡ lv 0⟩⟩ :then ⦃
+      ⟨call :fn copy_expr_node :args ⟦:dst node :src_node r_node⟧⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨when :cond ⟨≡ kind EK_SUB⟩ :then ⦃
+    ⟨when :cond ⟨∧ r_is_int ⟨≡ rv 0⟩⟩ :then ⦃
+      ⟨call :fn copy_expr_node :args ⟦:dst node :src_node l_node⟧⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨when :cond ⟨≡ kind EK_MUL⟩ :then ⦃
+    ⟨when :cond ⟨∨ ⟨∧ l_is_int ⟨≡ lv 0⟩⟩ ⟨∧ r_is_int ⟨≡ rv 0⟩⟩⟩ :then ⦃
+      ⟨set :val node :field kind :to EK_INT⟩
+      ⟨set :val node :field val :to 0⟩
+      ⟨set :val node :field name_start :to 0⟩
+      ⟨set :val node :field name_end :to 0⟩
+      ⟨set :val node :field left :to -1⟩
+      ⟨set :val node :field right :to -1⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+    ⟨when :cond ⟨∧ r_is_int ⟨≡ rv 1⟩⟩ :then ⦃
+      ⟨call :fn copy_expr_node :args ⟦:dst node :src_node l_node⟧⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+    ⟨when :cond ⟨∧ l_is_int ⟨≡ lv 1⟩⟩ :then ⦃
+      ⟨call :fn copy_expr_node :args ⟦:dst node :src_node r_node⟧⟩
+      ⟨return :val ⟨+ total 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  total
+⦄⟩
+
+⟨const :name BC_PUSH :type i32 :val 1⟩
+
+⟨const :name BC_LOAD :type i32 :val 2⟩
+
+⟨const :name BC_STORE :type i32 :val 3⟩
+
+⟨const :name BC_ADD :type i32 :val 4⟩
+
+⟨const :name BC_SUB :type i32 :val 5⟩
+
+⟨const :name BC_MUL :type i32 :val 6⟩
+
+⟨const :name BC_OUT :type i32 :val 7⟩
+
+⟨struct :name BcInsn :fields ⟦(op i32) (arg i32)⟧⟩
+
+⟨struct :name BcSlot :fields ⟦(start i32) (end i32) (depth i32) (slot i32)⟧⟩
+
+⟨struct :name BcProgram :fields ⟦(ok bool) (err_code i32) (insns List<BcInsn>) (slot_count i32) (fold_count i32) (simp_count i32) (dead_count i32)⟧⟩
+
+⟨struct :name VmResult :fields ⟦(ok bool) (value i32) (insn_count i32)⟧⟩
+
+⟨fn :name bc_lookup_slot :params ⟦(src Bytes) (slots List<BcSlot>) (ns i32) (ne i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name i :type i32 :val ⟨- ⟨list_len :list slots⟩ 1⟩⟩
+  ⟨while :cond ⟨≥ i 0⟩ :body ⦃
+    ⟨let :name entry :type BcSlot :val ⟨list_get :list slots :idx i⟩⟩
+    ⟨when :cond ⟨call :fn range_eq :args ⟦:src src :s1 ⟨get :val entry :field start⟩ :e1 ⟨get :val entry :field end⟩ :s2 ns :e2 ne⟧⟩ :then ⟨return :val ⟨get :val entry :field slot⟩⟩⟩
+    ⟨≔ :var i :val ⟨- i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name bc_pop_depth :params ⟦(slots List<BcSlot>) (depth i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name done :type bool :val false⟩
+  ⟨while :cond ⟨∧ ⟨> ⟨list_len :list slots⟩ 0⟩ ⟨¬ done⟩⟩ :body ⦃
+    ⟨let :name top :type BcSlot :val ⟨list_get :list slots :idx ⟨- ⟨list_len :list slots⟩ 1⟩⟩⟩
+    ⟨if :cond ⟨≡ ⟨get :val top :field depth⟩ depth⟩
+      :then ⦃
+        ⟨list_pop :list slots⟩
+        unit
+      ⦄
+      :else ⟨≔ :var done :val true⟩⟩
+  ⦄⟩
+  unit
+⦄⟩
+
+⟨fn :name bc_emit_expr :params ⟦(src Bytes) (exprs List<ExprNode>) (slots List<BcSlot>) (insns List<BcInsn>) (idx i32)⟧ :ret bool :effects mem :body ⦃
+  ⟨let :name node :type ExprNode :val ⟨list_get :list exprs :idx idx⟩⟩
+  ⟨let :name kind :type i32 :val ⟨get :val node :field kind⟩⟩
+  ⟨when :cond ⟨≡ kind EK_INT⟩ :then ⦃
+    ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op BC_PUSH :arg ⟨get :val node :field val⟩⟧⟩⟩
+    ⟨return :val true⟩
+  ⦄⟩
+  ⟨when :cond ⟨≡ kind EK_VAR⟩ :then ⦃
+    ⟨let :name slot :type i32 :val ⟨call :fn bc_lookup_slot :args ⟦:src src :slots slots :ns ⟨get :val node :field name_start⟩ :ne ⟨get :val node :field name_end⟩⟧⟩⟩
+    ⟨when :cond ⟨< slot 0⟩ :then ⟨return :val false⟩⟩
+    ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op BC_LOAD :arg slot⟧⟩⟩
+    ⟨return :val true⟩
+  ⦄⟩
+  ⟨when :cond ⟨¬ ⟨call :fn bc_emit_expr :args ⟦:src src :exprs exprs :slots slots :insns insns :idx ⟨get :val node :field left⟩⟧⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn bc_emit_expr :args ⟦:src src :exprs exprs :slots slots :insns insns :idx ⟨get :val node :field right⟩⟧⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name op :type i32 :val ⟨match :val kind :cases ⟦
+    (EK_ADD BC_ADD)
+    (EK_SUB BC_SUB)
+    (EK_MUL BC_MUL)
+  ⟧ :else 0⟩⟩
+  ⟨when :cond ⟨≡ op 0⟩ :then ⟨return :val false⟩⟩
+  ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op op :arg 0⟧⟩⟩
+  true
+⦄⟩
+
+⟨fn :name compile_to_bytecode :params ⟦(src Bytes)⟧ :ret BcProgram :effects mem :body ⦃
+  ⟨let :name empty_insns :type List<BcInsn> :val ⟨list_new :elem BcInsn :cap 16⟩⟩
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src src⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val p :field ok⟩⟩ :then ⟨return :val ⟨new :type BcProgram :fields ⟦:ok false :err_code ⟨get :val p :field err_code⟩ :insns empty_insns :slot_count 0 :fold_count 0 :simp_count 0 :dead_count 0⟧⟩⟩⟩
+  ⟨let :name chk :type CheckResult :val ⟨call :fn check_program_res :args ⟦:p p⟧⟩⟩
+  ⟨when :cond ⟨≠ ⟨get :val chk :field err_code⟩ ERR_OK⟩ :then ⟨return :val ⟨new :type BcProgram :fields ⟦:ok false :err_code ⟨get :val chk :field err_code⟩ :insns empty_insns :slot_count 0 :fold_count 0 :simp_count 0 :dead_count ⟨get :val chk :field dead_count⟩⟧⟩⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name stmts :type List<StmtNode> :val ⟨get :val p :field stmts⟩⟩
+  ⟨let :name slots :type List<BcSlot> :val ⟨list_new :elem BcSlot :cap 16⟩⟩
+  ⟨let :name insns :type List<BcInsn> :val ⟨list_new :elem BcInsn :cap 32⟩⟩
+  ⟨let :name depth :type i32 :val 0⟩
+  ⟨let :name next_slot :type i32 :val 0⟩
+  ⟨let :name folds :type i32 :val 0⟩
+  ⟨let :name simps :type i32 :val 0⟩
+  ⟨let :name has_out :type bool :val false⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name count :type i32 :val ⟨list_len :list stmts⟩⟩
+  ⟨while :cond ⟨< i count⟩ :body ⦃
+    ⟨let :name st :type StmtNode :val ⟨list_get :list stmts :idx i⟩⟩
+    ⟨let :name kind :type i32 :val ⟨get :val st :field kind⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ kind SK_BLOCK_ENTER⟩ ⟨≔ :var depth :val ⟨+ depth 1⟩⟩)
+      (⟨≡ kind SK_BLOCK_EXIT⟩ ⦃
+        ⟨call :fn bc_pop_depth :args ⟦:slots slots :depth depth⟧⟩
+        ⟨≔ :var depth :val ⟨- depth 1⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨let :name e_idx :type i32 :val ⟨get :val st :field expr_idx⟩⟩
+      ⟨≔ :var folds :val ⟨+ folds ⟨call :fn fold_expr :args ⟦:exprs exprs :idx e_idx⟧⟩⟩⟩
+      ⟨≔ :var simps :val ⟨+ simps ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx e_idx⟧⟩⟩⟩
+      ⟨when :cond ⟨¬ ⟨call :fn bc_emit_expr :args ⟦:src src :exprs exprs :slots slots :insns insns :idx e_idx⟧⟩⟩ :then ⟨return :val ⟨new :type BcProgram :fields ⟦:ok false :err_code ERR_UNDEF_VAR :insns empty_insns :slot_count next_slot :fold_count folds :simp_count simps :dead_count ⟨get :val chk :field dead_count⟩⟧⟩⟩⟩
+      ⟨if :cond ⟨≡ kind SK_LET⟩
+        :then ⦃
+          ⟨let :name sl :type i32 :val next_slot⟩
+          ⟨≔ :var next_slot :val ⟨+ next_slot 1⟩⟩
+          ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op BC_STORE :arg sl⟧⟩⟩
+          ⟨list_push :list slots :val ⟨new :type BcSlot :fields ⟦:start ⟨get :val st :field name_start⟩ :end ⟨get :val st :field name_end⟩ :depth depth :slot sl⟧⟩⟩
+        ⦄
+        :else ⦃
+          ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op BC_OUT :arg 0⟧⟩⟩
+          ⟨≔ :var has_out :val true⟩
+        ⦄⟩
+    ⦄⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨if :cond has_out
+    :then ⟨new :type BcProgram :fields ⟦:ok true :err_code ERR_OK :insns insns :slot_count next_slot :fold_count folds :simp_count simps :dead_count ⟨get :val chk :field dead_count⟩⟧⟩
+    :else ⟨new :type BcProgram :fields ⟦:ok false :err_code ERR_NO_OUT :insns empty_insns :slot_count next_slot :fold_count folds :simp_count simps :dead_count ⟨get :val chk :field dead_count⟩⟧⟩⟩
+⦄⟩
+
+⟨fn :name vm_exec :params ⟦(prog BcProgram)⟧ :ret VmResult :effects mem :body ⦃
+  ⟨when :cond ⟨¬ ⟨get :val prog :field ok⟩⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count 0⟧⟩⟩⟩
+  ⟨let :name insns :type List<BcInsn> :val ⟨get :val prog :field insns⟩⟩
+  ⟨let :name n_slots :type i32 :val ⟨get :val prog :field slot_count⟩⟩
+  ⟨let :name mem_slots :type List<i32> :val ⟨list_new :elem i32 :cap 16⟩⟩
+  ⟨let :name k :type i32 :val 0⟩
+  ⟨while :cond ⟨< k n_slots⟩ :body ⦃
+    ⟨list_push :list mem_slots :val 0⟩
+    ⟨≔ :var k :val ⟨+ k 1⟩⟩
+  ⦄⟩
+  ⟨let :name stack :type List<i32> :val ⟨list_new :elem i32 :cap 32⟩⟩
+  ⟨let :name has_out :type bool :val false⟩
+  ⟨let :name out_val :type i32 :val 0⟩
+  ⟨let :name ip :type i32 :val 0⟩
+  ⟨let :name n_insns :type i32 :val ⟨list_len :list insns⟩⟩
+  ⟨while :cond ⟨< ip n_insns⟩ :body ⦃
+    ⟨let :name insn :type BcInsn :val ⟨list_get :list insns :idx ip⟩⟩
+    ⟨let :name op :type i32 :val ⟨get :val insn :field op⟩⟩
+    ⟨let :name arg :type i32 :val ⟨get :val insn :field arg⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ op BC_PUSH⟩ ⟨list_push :list stack :val arg⟩)
+      (⟨≡ op BC_LOAD⟩ ⦃
+        ⟨when :cond ⟨∨ ⟨< arg 0⟩ ⟨≥ arg n_slots⟩⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨list_push :list stack :val ⟨list_get :list mem_slots :idx arg⟩⟩
+      ⦄)
+      (⟨≡ op BC_STORE⟩ ⦃
+        ⟨when :cond ⟨∨ ⟨< ⟨list_len :list stack⟩ 1⟩ ⟨∨ ⟨< arg 0⟩ ⟨≥ arg n_slots⟩⟩⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨let :name v :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_set :list mem_slots :idx arg :val v⟩
+      ⦄)
+      (⟨≡ op BC_ADD⟩ ⦃
+        ⟨when :cond ⟨< ⟨list_len :list stack⟩ 2⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨let :name rhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name lhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨+ lhs rhs⟩⟩
+      ⦄)
+      (⟨≡ op BC_SUB⟩ ⦃
+        ⟨when :cond ⟨< ⟨list_len :list stack⟩ 2⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨let :name rhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name lhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨- lhs rhs⟩⟩
+      ⦄)
+      (⟨≡ op BC_MUL⟩ ⦃
+        ⟨when :cond ⟨< ⟨list_len :list stack⟩ 2⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨let :name rhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name lhs :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨* lhs rhs⟩⟩
+      ⦄)
+      (⟨≡ op BC_OUT⟩ ⦃
+        ⟨when :cond ⟨< ⟨list_len :list stack⟩ 1⟩ :then ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+        ⟨≔ :var out_val :val ⟨list_pop :list stack⟩⟩
+        ⟨≔ :var has_out :val true⟩
+      ⦄)
+    ⟧ :else ⟨return :val ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count ip⟧⟩⟩⟩
+    ⟨≔ :var ip :val ⟨+ ip 1⟩⟩
+  ⦄⟩
+  ⟨if :cond has_out
+    :then ⟨new :type VmResult :fields ⟦:ok true :value out_val :insn_count n_insns⟧⟩
+    :else ⟨new :type VmResult :fields ⟦:ok false :value 0 :insn_count n_insns⟧⟩⟩
+⦄⟩
+
+⟨fn :name run_bytecode_vm :params ⟦(src Bytes)⟧ :ret VmResult :effects mem :body ⦃
+  ⟨let :name prog :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src src⟧⟩⟩
+  ⟨call :fn vm_exec :args ⟦:prog prog⟧⟩
+⦄⟩
+
+⟨test :name test_alg_simp_add_zero :body ⦃
+  ⟨let :name r1 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 7; out x + 0;"⟧⟩⟩
+  ⟨let :name r2 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 9; out 0 + x;"⟧⟩⟩
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src b"let x = 5; out x + 0;"⟧⟩⟩
+  ⟨let :name st1 :type StmtNode :val ⟨list_get :list ⟨get :val p :field stmts⟩ :idx 1⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name s :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx ⟨get :val st1 :field expr_idx⟩⟧⟩⟩
+  ⟨let :name e1 :type ExprNode :val ⟨list_get :list exprs :idx ⟨get :val st1 :field expr_idx⟩⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val r1 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r1 :field value⟩ 7⟩ ⟨≡ ⟨get :val r1 :field simp_count⟩ 1⟩⟩⟩
+    ⟨∧ ⟨∧ ⟨get :val r2 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r2 :field value⟩ 9⟩ ⟨≡ ⟨get :val r2 :field simp_count⟩ 1⟩⟩⟩
+       ⟨∧ ⟨≡ s 1⟩ ⟨≡ ⟨get :val e1 :field kind⟩ EK_VAR⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_alg_simp_sub_zero :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 13; out x - 0;"⟧⟩⟩
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src b"let x = 13; out x - 0;"⟧⟩⟩
+  ⟨let :name st1 :type StmtNode :val ⟨list_get :list ⟨get :val p :field stmts⟩ :idx 1⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name s :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx ⟨get :val st1 :field expr_idx⟩⟧⟩⟩
+  ⟨let :name e1 :type ExprNode :val ⟨list_get :list exprs :idx ⟨get :val st1 :field expr_idx⟩⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩
+    ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 13⟩
+      ⟨∧ ⟨≡ ⟨get :val r :field simp_count⟩ 1⟩
+        ⟨∧ ⟨≡ s 1⟩ ⟨≡ ⟨get :val e1 :field kind⟩ EK_VAR⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_alg_simp_mul_one :body ⦃
+  ⟨let :name r1 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 11; out x * 1;"⟧⟩⟩
+  ⟨let :name r2 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 12; out 1 * x;"⟧⟩⟩
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src b"let x = 12; out 1 * x;"⟧⟩⟩
+  ⟨let :name st1 :type StmtNode :val ⟨list_get :list ⟨get :val p :field stmts⟩ :idx 1⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name s :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx ⟨get :val st1 :field expr_idx⟩⟧⟩⟩
+  ⟨let :name e1 :type ExprNode :val ⟨list_get :list exprs :idx ⟨get :val st1 :field expr_idx⟩⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val r1 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r1 :field value⟩ 11⟩ ⟨≡ ⟨get :val r1 :field simp_count⟩ 1⟩⟩⟩
+    ⟨∧ ⟨∧ ⟨get :val r2 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r2 :field value⟩ 12⟩ ⟨≡ ⟨get :val r2 :field simp_count⟩ 1⟩⟩⟩
+       ⟨∧ ⟨≡ s 1⟩ ⟨≡ ⟨get :val e1 :field kind⟩ EK_VAR⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_alg_simp_mul_zero :body ⦃
+  ⟨let :name r1 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 99; out x * 0;"⟧⟩⟩
+  ⟨let :name r2 :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 99; out 0 * x;"⟧⟩⟩
+  ⟨let :name p :type ParserState :val ⟨call :fn parse_program :args ⟦:src b"let x = 99; out x * 0;"⟧⟩⟩
+  ⟨let :name st1 :type StmtNode :val ⟨list_get :list ⟨get :val p :field stmts⟩ :idx 1⟩⟩
+  ⟨let :name exprs :type List<ExprNode> :val ⟨get :val p :field exprs⟩⟩
+  ⟨let :name s :type i32 :val ⟨call :fn simplify_expr :args ⟦:exprs exprs :idx ⟨get :val st1 :field expr_idx⟩⟧⟩⟩
+  ⟨let :name e1 :type ExprNode :val ⟨list_get :list exprs :idx ⟨get :val st1 :field expr_idx⟩⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val r1 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r1 :field value⟩ 0⟩ ⟨≡ ⟨get :val r1 :field simp_count⟩ 1⟩⟩⟩
+    ⟨∧ ⟨∧ ⟨get :val r2 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r2 :field value⟩ 0⟩ ⟨≡ ⟨get :val r2 :field simp_count⟩ 1⟩⟩⟩
+       ⟨∧ ⟨≡ s 1⟩ ⟨∧ ⟨≡ ⟨get :val e1 :field kind⟩ EK_INT⟩ ⟨≡ ⟨get :val e1 :field val⟩ 0⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_alg_simp_nested_combo :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 6; out (x * 1 + 0) - 0 + (x * 0);"⟧⟩⟩
+  ⟨let :name vm :type VmResult :val ⟨call :fn run_bytecode_vm :args ⟦:src b"let x = 6; out (x * 1 + 0) - 0 + (x * 0);"⟧⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val r :field ok⟩ ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 6⟩ ⟨≡ ⟨get :val r :field simp_count⟩ 5⟩⟩⟩
+    ⟨∧ ⟨get :val vm :field ok⟩ ⟨≡ ⟨get :val vm :field value⟩ 6⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_alg_simp_after_const_fold :body ⦃
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src b"let x = 15; out (x + (2 - 2)) * (3 - 2);"⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩
+    ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 15⟩
+      ⟨∧ ⟨≡ ⟨get :val r :field fold_count⟩ 2⟩
+        ⟨≡ ⟨get :val r :field simp_count⟩ 2⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vm_equiv_multi_stmt :body ⦃
+  ⟨let :name src :type Bytes :val b"let a = 3; let b = a * 4 + 2; out a + b; out b - a;"⟩
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src src⟧⟩⟩
+  ⟨let :name vm :type VmResult :val ⟨call :fn run_bytecode_vm :args ⟦:src src⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩
+    ⟨∧ ⟨get :val vm :field ok⟩
+      ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 11⟩
+        ⟨∧ ⟨≡ ⟨get :val vm :field value⟩ ⟨get :val r :field value⟩⟩
+          ⟨> ⟨get :val vm :field insn_count⟩ 0⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vm_equiv_nested_shadowing :body ⦃
+  ⟨let :name src :type Bytes :val b"let x = 10; let y = 0; { let x = 20; { let x = x + 5; out x; } let z = x + 1; out z; } out x + y;"⟩
+  ⟨let :name r :type RunResult :val ⟨call :fn run_program :args ⟦:src src⟧⟩⟩
+  ⟨let :name bc :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src src⟧⟩⟩
+  ⟨let :name vm :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog bc⟧⟩⟩
+  ⟨∧ ⟨get :val r :field ok⟩
+    ⟨∧ ⟨get :val bc :field ok⟩
+      ⟨∧ ⟨get :val vm :field ok⟩
+        ⟨∧ ⟨≡ ⟨get :val bc :field slot_count⟩ 5⟩
+          ⟨∧ ⟨≡ ⟨get :val r :field value⟩ 10⟩
+            ⟨≡ ⟨get :val vm :field value⟩ ⟨get :val r :field value⟩⟩⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vm_equiv_precedence_and_neg :body ⦃
+  ⟨let :name src1 :type Bytes :val b"let a = 2 + 3 * 4; out (a - 4) * 2;"⟩
+  ⟨let :name src2 :type Bytes :val b"let x = -7; let y = 3; out x * y + -4;"⟩
+  ⟨let :name r1 :type RunResult :val ⟨call :fn run_program :args ⟦:src src1⟧⟩⟩
+  ⟨let :name v1 :type VmResult :val ⟨call :fn run_bytecode_vm :args ⟦:src src1⟧⟩⟩
+  ⟨let :name r2 :type RunResult :val ⟨call :fn run_program :args ⟦:src src2⟧⟩⟩
+  ⟨let :name v2 :type VmResult :val ⟨call :fn run_bytecode_vm :args ⟦:src src2⟧⟩⟩
+  ⟨∧
+    ⟨∧ ⟨get :val v1 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val v1 :field value⟩ ⟨get :val r1 :field value⟩⟩ ⟨≡ ⟨get :val v1 :field value⟩ 20⟩⟩⟩
+    ⟨∧ ⟨get :val v2 :field ok⟩ ⟨∧ ⟨≡ ⟨get :val v2 :field value⟩ ⟨get :val r2 :field value⟩⟩ ⟨≡ ⟨get :val v2 :field value⟩ -25⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vm_error_propagation :body ⦃
+  ⟨let :name b_parse :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src b"out 1"⟧⟩⟩
+  ⟨let :name v_parse :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog b_parse⟧⟩⟩
+  ⟨let :name b_dup :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src b"let x = 1; let x = 2; out x;"⟧⟩⟩
+  ⟨let :name v_dup :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog b_dup⟧⟩⟩
+  ⟨let :name b_undef :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src b"out missing;"⟧⟩⟩
+  ⟨let :name v_undef :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog b_undef⟧⟩⟩
+  ⟨let :name b_noout :type BcProgram :val ⟨call :fn compile_to_bytecode :args ⟦:src b"let x = 42;"⟧⟩⟩
+  ⟨let :name v_noout :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog b_noout⟧⟩⟩
+  ⟨∧
+    ⟨∧ ⟨∧ ⟨¬ ⟨get :val b_parse :field ok⟩⟩ ⟨≡ ⟨get :val b_parse :field err_code⟩ ERR_PARSE⟩⟩ ⟨¬ ⟨get :val v_parse :field ok⟩⟩⟩
+    ⟨∧ ⟨∧ ⟨∧ ⟨¬ ⟨get :val b_dup :field ok⟩⟩ ⟨≡ ⟨get :val b_dup :field err_code⟩ ERR_DUP_BIND⟩⟩ ⟨¬ ⟨get :val v_dup :field ok⟩⟩⟩
+       ⟨∧ ⟨∧ ⟨∧ ⟨¬ ⟨get :val b_undef :field ok⟩⟩ ⟨≡ ⟨get :val b_undef :field err_code⟩ ERR_UNDEF_VAR⟩⟩ ⟨¬ ⟨get :val v_undef :field ok⟩⟩⟩
+          ⟨∧ ⟨∧ ⟨¬ ⟨get :val b_noout :field ok⟩⟩ ⟨≡ ⟨get :val b_noout :field err_code⟩ ERR_NO_OUT⟩⟩ ⟨¬ ⟨get :val v_noout :field ok⟩⟩⟩⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vm_stack_underflow_clean_error :body ⦃
+  ⟨let :name insns :type List<BcInsn> :val ⟨list_new :elem BcInsn :cap 4⟩⟩
+  ⟨list_push :list insns :val ⟨new :type BcInsn :fields ⟦:op BC_ADD :arg 0⟧⟩⟩
+  ⟨let :name bad_prog :type BcProgram :val ⟨new :type BcProgram :fields ⟦:ok true :err_code ERR_OK :insns insns :slot_count 0 :fold_count 0 :simp_count 0 :dead_count 0⟧⟩⟩
+  ⟨let :name vr :type VmResult :val ⟨call :fn vm_exec :args ⟦:prog bad_prog⟧⟩⟩
+  ⟨∧ ⟨¬ ⟨get :val vr :field ok⟩⟩ ⟨≡ ⟨get :val vr :field insn_count⟩ 0⟩⟩
+⦄ :expect true⟩
