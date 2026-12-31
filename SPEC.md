@@ -1,4 +1,4 @@
-# AI-Lang (Phase 30) Specification
+# AI-Lang (Phase 32) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -20,9 +20,10 @@ A safe, zero-ambiguity programming language designed for AI generation, compilin
 - Base types: `i32`, `bool`, `Bytes`, `ByteVec`, `Unit`, `⊥` (bottom/diverging type for `return`, `break`, `continue`, and `loop` without `break`; unifies with any branch type `T` in `if`/`when`/`cond`/`match`). No implicit conversions between base types.
 - User-defined `struct` types (allocated on linear memory, passed by reference)
 - Generic dynamic array type: `List<T>` where `T` is any non-`Unit` type
-- Effects (`pure ⊆ mem`):
-  - `pure`: cannot allocate or mutate memory (`new`, `set`, `bytes_new`, `bytes_set`, `vec_new`, `vec_push`, `list_new`, `list_set`, `list_push`, `list_pop`, `list_clear`), and cannot call `mem` functions. Reading fields/elements IS allowed in `pure`.
-  - `mem`: can allocate, mutate, and call `mem` or `pure` functions (`pure ⊆ mem`).
+- Effects (`pure ⊆ alloc ⊆ mem`):
+  - `pure`: cannot allocate or mutate memory (`new`, `set`, `bytes_new`, `bytes_set`, `vec_new`, `vec_push`, `list_new`, `list_set`, `list_push`, `list_pop`, `list_clear`), and cannot call `alloc` or `mem` functions. Reading fields/elements IS allowed in `pure`.
+  - `alloc`: can allocate fresh values (`new`, `bytes_new`, `vec_new`, `list_new`) and call `pure` or `alloc` functions, but cannot mutate existing memory (`set`, `bytes_set`, `vec_push`, `list_set`, `list_push`, `list_pop`, `list_clear`) or call `mem` functions.
+  - `mem`: can allocate, mutate, and call `pure`, `alloc`, or `mem` functions (`pure ⊆ alloc ⊆ mem`).
 - **Evaluation order**: arguments and subexpressions evaluate strictly left-to-right. **`∧` and `∨` are short-circuiting** (compiled to WASM `if (result i32)` blocks), so bounds-checked guards like `⟨∧ ⟨< i n⟩ ⟨≡ ⟨bytes_get :buf s :idx i⟩ 'a'⟩⟩` are safe.
 
 ## Linear Memory ABI (Host / JS Interop)
@@ -74,10 +75,10 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `min_i32`, `max_i32`: `⟦(a i32) (b i32)⟧ -> i32` (`pure`)
 - `clamp_i32`: `⟦(x i32) (lo i32) (hi i32)⟧ -> i32` (`pure`)
 - `parse_u32_at`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; returns `-1` on failure)
-- `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; returns `{ok, val, next}`)
-- `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; supports optional leading `-`)
+- `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; returns `{ok, val, next}`)
+- `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; supports optional leading `-`)
 - `hex_val`: `⟦(ch i32)⟧ -> i32` (`pure`; returns `0..15` for ASCII hex digit or `-1`)
-- `parse_int_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`mem`; decimal/`0x`/`0b`, optional `-`, `_` separators; rejects malformed `1__0`, `10_`, `0x_1`)
+- `parse_int_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; decimal/`0x`/`0b`, optional `-`, `_` separators; rejects malformed `1__0`, `10_`, `0x_1`)
 
 `std_wasm.ai` (Stage 0 WASM binary emitter):
 - Section/type constants: `WASM_VAL_I32` (`0x7f`), `WASM_TYPE_VOID` (`0x40`), `WASM_SEC_TYPE` (`1`), `WASM_SEC_FUNC` (`3`), `WASM_SEC_MEM` (`5`), `WASM_SEC_GLOBAL` (`6`), `WASM_SEC_EXPORT` (`7`), `WASM_SEC_CODE` (`10`), `WASM_SEC_DATA` (`11`), `WASM_EXPORT_FUNC` (`0x00`), `WASM_EXPORT_MEM` (`2`)
@@ -106,7 +107,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - Reassignment (`Unit`): `⟨≔ :var x :val 20⟩`
 - Conditional (both branches required, types unified with `⊥`): `⟨if :cond c :then t :else e⟩`
 - One-armed conditional (`Unit`; `:then` may be `Unit` or `⊥`): `⟨when :cond c :then t⟩`
-- Multi-way conditional (short-circuiting, types unified with `⊥`): `⟨cond :cases ⟦(c1 e1) (c2 e2)⟧ :else default⟩`
+- Multi-way conditional (short-circuiting, types unified with `⊥`; branch bodies accept single expressions or `⦃...⦄` blocks, and statement-position `cond` uses `:else unit` with `Unit` branches): `⟨cond :cases ⟦(c1 e1) (c2 e2)⟧ :else default⟩`
 - Literal/const pattern dispatch (`:val` evaluated once, `i32` or `bool`, types unified with `⊥`): `⟨match :val ch :cases ⟦('+' 1) (WASM_SEC_TYPE 2)⟧ :else 0⟩`
 - Loops:
   - `⟨while :cond c :body ⦃ ... ⦄⟩` (`Unit`)
@@ -134,7 +135,8 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
 
-## Notes & Idioms (Phase 31)
+## Notes & Idioms (Phase 32)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.
+- **AST-path diagnostics**: Semantic/type/effect errors inside functions and tests include `ast_path` (e.g., `fn[demo].:body.[0].let[x].+` or `test[my_t].:body.[0].when.[0].return`) alongside `line`/`col` so tools and AI agents can locate failing nodes without counting lines.

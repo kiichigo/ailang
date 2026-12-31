@@ -1,0 +1,557 @@
+; json_mini_v32.ai - Arena-based JSON subset parser & query library in AI-Lang (Phase 32)
+; Subset: null, bool, signed i32 integers, ASCII strings (with \" and \\ escapes), arrays, objects.
+
+⟨import :path b"std_num.ai"⟩
+
+; JSON node kind constants
+⟨const :name JSON_NULL   :type i32 :val 0⟩
+⟨const :name JSON_BOOL   :type i32 :val 1⟩
+⟨const :name JSON_INT    :type i32 :val 2⟩
+⟨const :name JSON_STR    :type i32 :val 3⟩
+⟨const :name JSON_ARRAY  :type i32 :val 4⟩
+⟨const :name JSON_OBJECT :type i32 :val 5⟩
+
+; Arena AST structs
+⟨struct :name JsonNode :fields ⟦
+  (kind i32)
+  (ival i32)
+  (str_id i32)
+  (head i32)
+  (count i32)
+⟧⟩
+
+⟨struct :name JsonEntry :fields ⟦
+  (key_id i32)
+  (val_idx i32)
+  (next i32)
+⟧⟩
+
+⟨struct :name JsonDoc :fields ⟦
+  (ok bool)
+  (root i32)
+  (err_pos i32)
+  (nodes List<JsonNode>)
+  (entries List<JsonEntry>)
+  (strings List<Bytes>)
+⟧⟩
+
+⟨struct :name StrRes :fields ⟦
+  (ok bool)
+  (str_id i32)
+  (next i32)
+⟧⟩
+
+⟨struct :name NodeRes :fields ⟦
+  (ok bool)
+  (node_idx i32)
+  (next i32)
+⟧⟩
+
+; ---- Internal arena & buffer helpers ----
+
+⟨fn :name vec_to_bytes :params ⟦(v ByteVec)⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨vec_len :vec v⟩⟩
+  ⟨let :name out :type Bytes :val ⟨bytes_new :len n⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨bytes_set :buf out :idx i :val ⟨vec_get :vec v :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  out
+⦄⟩
+
+⟨fn :name doc_add_node :params ⟦
+  (doc JsonDoc) (kind i32) (ival i32) (str_id i32) (head i32) (count i32)
+⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name nodes :type List<JsonNode> :val ⟨get :val doc :field nodes⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list nodes⟩⟩
+  ⟨list_push :list nodes :val ⟨new :type JsonNode :fields ⟦
+    :kind kind :ival ival :str_id str_id :head head :count count
+  ⟧⟩⟩
+  idx
+⦄⟩
+
+⟨fn :name doc_add_entry :params ⟦
+  (doc JsonDoc) (key_id i32) (val_idx i32) (next i32)
+⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list entries⟩⟩
+  ⟨list_push :list entries :val ⟨new :type JsonEntry :fields ⟦
+    :key_id key_id :val_idx val_idx :next next
+  ⟧⟩⟩
+  idx
+⦄⟩
+
+⟨fn :name doc_add_string :params ⟦(doc JsonDoc) (s Bytes)⟧ :ret i32 :effects mem :body ⦃
+  ⟨let :name strings :type List<Bytes> :val ⟨get :val doc :field strings⟩⟩
+  ⟨let :name idx :type i32 :val ⟨list_len :list strings⟩⟩
+  ⟨list_push :list strings :val s⟩
+  idx
+⦄⟩
+
+; ---- Recursive-descent parser ----
+
+⟨fn :name parse_string :params ⟦(doc JsonDoc) (src Bytes) (offset i32)⟧ :ret StrRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨≥ offset n⟩ ⟨≠ ⟨bytes_get :buf src :idx offset⟩ '"'⟩⟩
+        :then ⟨return :val ⟨new :type StrRes :fields ⟦:ok false :str_id -1 :next offset⟧⟩⟩⟩
+  ⟨let :name i :type i32 :val ⟨+ offset 1⟩⟩
+  ⟨let :name buf :type ByteVec :val ⟨vec_new :cap 16⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨≡ ch '"'⟩ :then ⦃
+      ⟨let :name s :type Bytes :val ⟨call :fn vec_to_bytes :args ⟦:v buf⟧⟩⟩
+      ⟨let :name sid :type i32 :val ⟨call :fn doc_add_string :args ⟦:doc doc :s s⟧⟩⟩
+      ⟨return :val ⟨new :type StrRes :fields ⟦:ok true :str_id sid :next ⟨+ i 1⟩⟧⟩⟩
+    ⦄⟩
+    ⟨when :cond ⟨< ch 32⟩
+          :then ⟨return :val ⟨new :type StrRes :fields ⟦:ok false :str_id -1 :next i⟧⟩⟩⟩
+    ⟨if :cond ⟨≡ ch '\\'⟩ :then ⦃
+      ⟨let :name j :type i32 :val ⟨+ i 1⟩⟩
+      ⟨when :cond ⟨≥ j n⟩
+            :then ⟨return :val ⟨new :type StrRes :fields ⟦:ok false :str_id -1 :next i⟧⟩⟩⟩
+      ⟨let :name esc :type i32 :val ⟨bytes_get :buf src :idx j⟩⟩
+      ⟨cond :cases ⟦
+        (⟨≡ esc '"'⟩ ⦃
+          ⟨vec_push :vec buf :val '"'⟩
+          ⟨≔ :var i :val ⟨+ j 1⟩⟩
+        ⦄)
+        (⟨≡ esc '\\'⟩ ⦃
+          ⟨vec_push :vec buf :val '\\'⟩
+          ⟨≔ :var i :val ⟨+ j 1⟩⟩
+        ⦄)
+      ⟧ :else ⟨return :val ⟨new :type StrRes :fields ⟦:ok false :str_id -1 :next j⟧⟩⟩⟩
+    ⦄ :else ⦃
+      ⟨vec_push :vec buf :val ch⟩
+      ⟨≔ :var i :val ⟨+ i 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ⟨new :type StrRes :fields ⟦:ok false :str_id -1 :next n⟧⟩
+⦄⟩
+
+⟨fn :name parse_array :params ⟦(doc JsonDoc) (src Bytes) (offset i32)⟧ :ret NodeRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨≥ offset n⟩ ⟨≠ ⟨bytes_get :buf src :idx offset⟩ '['⟩⟩
+        :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next offset⟧⟩⟩⟩
+  ⟨let :name i :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ offset 1⟩⟧⟩⟩
+  ⟨when :cond ⟨≥ i n⟩
+        :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ ']'⟩ :then ⦃
+    ⟨let :name empty_id :type i32 :val ⟨call :fn doc_add_node :args ⟦
+      :doc doc :kind JSON_ARRAY :ival 0 :str_id -1 :head -1 :count 0
+    ⟧⟩⟩
+    ⟨return :val ⟨new :type NodeRes :fields ⟦:ok true :node_idx empty_id :next ⟨+ i 1⟩⟧⟩⟩
+  ⦄⟩
+  ⟨let :name head :type i32 :val -1⟩
+  ⟨let :name tail :type i32 :val -1⟩
+  ⟨let :name count :type i32 :val 0⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨while :cond true :body ⦃
+    ⟨let :name elem :type NodeRes :val ⟨call :fn parse_value :args ⟦:doc doc :src src :offset i⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val elem :field ok⟩⟩
+          :then ⟨return :val elem⟩⟩
+    ⟨let :name eidx :type i32 :val ⟨call :fn doc_add_entry :args ⟦
+      :doc doc :key_id -1 :val_idx ⟨get :val elem :field node_idx⟩ :next -1
+    ⟧⟩⟩
+    ⟨if :cond ⟨< head 0⟩ :then ⦃
+      ⟨≔ :var head :val eidx⟩
+      ⟨≔ :var tail :val eidx⟩
+    ⦄ :else ⦃
+      ⟨set :val ⟨list_get :list entries :idx tail⟩ :field next :to eidx⟩
+      ⟨≔ :var tail :val eidx⟩
+    ⦄⟩
+    ⟨≔ :var count :val ⟨+ count 1⟩⟩
+    ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val elem :field next⟩⟧⟩⟩
+    ⟨when :cond ⟨≥ i n⟩
+          :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+    ⟨let :name sep :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ sep ','⟩ ⦃
+        ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ i 1⟩⟧⟩⟩
+      ⦄)
+      (⟨≡ sep ']'⟩ ⦃
+        ⟨let :name arr_id :type i32 :val ⟨call :fn doc_add_node :args ⟦
+          :doc doc :kind JSON_ARRAY :ival 0 :str_id -1 :head head :count count
+        ⟧⟩⟩
+        ⟨return :val ⟨new :type NodeRes :fields ⟦:ok true :node_idx arr_id :next ⟨+ i 1⟩⟧⟩⟩
+      ⦄)
+    ⟧ :else ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+  ⦄⟩
+  ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩
+⦄⟩
+
+⟨fn :name parse_object :params ⟦(doc JsonDoc) (src Bytes) (offset i32)⟧ :ret NodeRes :effects mem :body ⦃
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨∨ ⟨≥ offset n⟩ ⟨≠ ⟨bytes_get :buf src :idx offset⟩ '{'⟩⟩
+        :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next offset⟧⟩⟩⟩
+  ⟨let :name i :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ offset 1⟩⟧⟩⟩
+  ⟨when :cond ⟨≥ i n⟩
+        :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ '}'⟩ :then ⦃
+    ⟨let :name empty_id :type i32 :val ⟨call :fn doc_add_node :args ⟦
+      :doc doc :kind JSON_OBJECT :ival 0 :str_id -1 :head -1 :count 0
+    ⟧⟩⟩
+    ⟨return :val ⟨new :type NodeRes :fields ⟦:ok true :node_idx empty_id :next ⟨+ i 1⟩⟧⟩⟩
+  ⦄⟩
+  ⟨let :name head :type i32 :val -1⟩
+  ⟨let :name tail :type i32 :val -1⟩
+  ⟨let :name count :type i32 :val 0⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨while :cond true :body ⦃
+    ⟨let :name kr :type StrRes :val ⟨call :fn parse_string :args ⟦:doc doc :src src :offset i⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val kr :field ok⟩⟩
+          :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next ⟨get :val kr :field next⟩⟧⟩⟩⟩
+    ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val kr :field next⟩⟧⟩⟩
+    ⟨when :cond ⟨∨ ⟨≥ i n⟩ ⟨≠ ⟨bytes_get :buf src :idx i⟩ ':'⟩⟩
+          :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+    ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ i 1⟩⟧⟩⟩
+    ⟨let :name vr :type NodeRes :val ⟨call :fn parse_value :args ⟦:doc doc :src src :offset i⟧⟩⟩
+    ⟨when :cond ⟨¬ ⟨get :val vr :field ok⟩⟩
+          :then ⟨return :val vr⟩⟩
+    ⟨let :name eidx :type i32 :val ⟨call :fn doc_add_entry :args ⟦
+      :doc doc :key_id ⟨get :val kr :field str_id⟩ :val_idx ⟨get :val vr :field node_idx⟩ :next -1
+    ⟧⟩⟩
+    ⟨if :cond ⟨< head 0⟩ :then ⦃
+      ⟨≔ :var head :val eidx⟩
+      ⟨≔ :var tail :val eidx⟩
+    ⦄ :else ⦃
+      ⟨set :val ⟨list_get :list entries :idx tail⟩ :field next :to eidx⟩
+      ⟨≔ :var tail :val eidx⟩
+    ⦄⟩
+    ⟨≔ :var count :val ⟨+ count 1⟩⟩
+    ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val vr :field next⟩⟧⟩⟩
+    ⟨when :cond ⟨≥ i n⟩
+          :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+    ⟨let :name sep :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ sep ','⟩ ⦃
+        ⟨≔ :var i :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨+ i 1⟩⟧⟩⟩
+      ⦄)
+      (⟨≡ sep '}'⟩ ⦃
+        ⟨let :name obj_id :type i32 :val ⟨call :fn doc_add_node :args ⟦
+          :doc doc :kind JSON_OBJECT :ival 0 :str_id -1 :head head :count count
+        ⟧⟩⟩
+        ⟨return :val ⟨new :type NodeRes :fields ⟦:ok true :node_idx obj_id :next ⟨+ i 1⟩⟧⟩⟩
+      ⦄)
+    ⟧ :else ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+  ⦄⟩
+  ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩
+⦄⟩
+
+⟨fn :name parse_value :params ⟦(doc JsonDoc) (src Bytes) (offset i32)⟧ :ret NodeRes :effects mem :body ⦃
+  ⟨let :name i :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset offset⟧⟩⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨when :cond ⟨≥ i n⟩
+        :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+  ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+  ⟨cond :cases ⟦
+    (⟨≡ ch 'n'⟩ ⦃
+      ⟨let :name nx :type i32 :val ⟨call :fn skip_keyword :args ⟦:src src :offset i :kw b"null"⟧⟩⟩
+      ⟨when :cond ⟨< nx 0⟩
+            :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+      ⟨let :name nid :type i32 :val ⟨call :fn doc_add_node :args ⟦
+        :doc doc :kind JSON_NULL :ival 0 :str_id -1 :head -1 :count 0
+      ⟧⟩⟩
+      ⟨new :type NodeRes :fields ⟦:ok true :node_idx nid :next nx⟧⟩
+    ⦄)
+    (⟨≡ ch 't'⟩ ⦃
+      ⟨let :name nx :type i32 :val ⟨call :fn skip_keyword :args ⟦:src src :offset i :kw b"true"⟧⟩⟩
+      ⟨when :cond ⟨< nx 0⟩
+            :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+      ⟨let :name nid :type i32 :val ⟨call :fn doc_add_node :args ⟦
+        :doc doc :kind JSON_BOOL :ival 1 :str_id -1 :head -1 :count 0
+      ⟧⟩⟩
+      ⟨new :type NodeRes :fields ⟦:ok true :node_idx nid :next nx⟧⟩
+    ⦄)
+    (⟨≡ ch 'f'⟩ ⦃
+      ⟨let :name nx :type i32 :val ⟨call :fn skip_keyword :args ⟦:src src :offset i :kw b"false"⟧⟩⟩
+      ⟨when :cond ⟨< nx 0⟩
+            :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+      ⟨let :name nid :type i32 :val ⟨call :fn doc_add_node :args ⟦
+        :doc doc :kind JSON_BOOL :ival 0 :str_id -1 :head -1 :count 0
+      ⟧⟩⟩
+      ⟨new :type NodeRes :fields ⟦:ok true :node_idx nid :next nx⟧⟩
+    ⦄)
+    (⟨≡ ch '"'⟩ ⦃
+      ⟨let :name sr :type StrRes :val ⟨call :fn parse_string :args ⟦:doc doc :src src :offset i⟧⟩⟩
+      ⟨when :cond ⟨¬ ⟨get :val sr :field ok⟩⟩
+            :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next ⟨get :val sr :field next⟩⟧⟩⟩⟩
+      ⟨let :name nid :type i32 :val ⟨call :fn doc_add_node :args ⟦
+        :doc doc :kind JSON_STR :ival 0 :str_id ⟨get :val sr :field str_id⟩ :head -1 :count 0
+      ⟧⟩⟩
+      ⟨new :type NodeRes :fields ⟦:ok true :node_idx nid :next ⟨get :val sr :field next⟩⟧⟩
+    ⦄)
+    (⟨≡ ch '['⟩ ⟨call :fn parse_array :args ⟦:doc doc :src src :offset i⟧⟩)
+    (⟨≡ ch '{'⟩ ⟨call :fn parse_object :args ⟦:doc doc :src src :offset i⟧⟩)
+    (⟨∨ ⟨≡ ch '-'⟩ ⟨call :fn is_digit :args ⟦:ch ch⟧⟩⟩ ⦃
+      ⟨let :name nr :type ParseRes :val ⟨call :fn parse_i32_res :args ⟦:src src :offset i⟧⟩⟩
+      ⟨when :cond ⟨¬ ⟨get :val nr :field ok⟩⟩
+            :then ⟨return :val ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩⟩
+      ⟨let :name nid :type i32 :val ⟨call :fn doc_add_node :args ⟦
+        :doc doc :kind JSON_INT :ival ⟨get :val nr :field val⟩ :str_id -1 :head -1 :count 0
+      ⟧⟩⟩
+      ⟨new :type NodeRes :fields ⟦:ok true :node_idx nid :next ⟨get :val nr :field next⟩⟧⟩
+    ⦄)
+  ⟧ :else ⟨new :type NodeRes :fields ⟦:ok false :node_idx -1 :next i⟧⟩⟩
+⦄⟩
+
+⟨fn :name json_parse :params ⟦(src Bytes)⟧ :ret JsonDoc :effects mem :body ⦃
+  ⟨let :name doc :type JsonDoc :val ⟨new :type JsonDoc :fields ⟦
+    :ok false
+    :root -1
+    :err_pos 0
+    :nodes ⟨list_new :elem JsonNode :cap 16⟩
+    :entries ⟨list_new :elem JsonEntry :cap 16⟩
+    :strings ⟨list_new :elem Bytes :cap 16⟩
+  ⟧⟩⟩
+  ⟨let :name res :type NodeRes :val ⟨call :fn parse_value :args ⟦:doc doc :src src :offset 0⟧⟩⟩
+  ⟨when :cond ⟨¬ ⟨get :val res :field ok⟩⟩ :then ⦃
+    ⟨set :val doc :field err_pos :to ⟨get :val res :field next⟩⟩
+    ⟨return :val doc⟩
+  ⦄⟩
+  ⟨let :name end :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset ⟨get :val res :field next⟩⟧⟩⟩
+  ⟨when :cond ⟨≠ end ⟨bytes_len :buf src⟩⟩ :then ⦃
+    ⟨set :val doc :field err_pos :to end⟩
+    ⟨return :val doc⟩
+  ⦄⟩
+  ⟨set :val doc :field ok :to true⟩
+  ⟨set :val doc :field root :to ⟨get :val res :field node_idx⟩⟩
+  ⟨set :val doc :field err_pos :to -1⟩
+  doc
+⦄⟩
+
+; ---- Structural query & inspection functions (pure / alloc) ----
+
+⟨fn :name json_node_kind :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name nodes :type List<JsonNode> :val ⟨get :val doc :field nodes⟩⟩
+  ⟨when :cond ⟨∨ ⟨< node_idx 0⟩ ⟨≥ node_idx ⟨list_len :list nodes⟩⟩⟩
+        :then ⟨return :val -1⟩⟩
+  ⟨get :val ⟨list_get :list nodes :idx node_idx⟩ :field kind⟩
+⦄⟩
+
+⟨fn :name json_is_null :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨≡ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_NULL⟩
+⦄⟩
+
+⟨fn :name json_get_int :params ⟦(doc JsonDoc) (node_idx i32) (fallback i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_INT⟩
+        :then ⟨return :val fallback⟩⟩
+  ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field ival⟩
+⦄⟩
+
+⟨fn :name json_get_int_res :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret ParseRes :effects alloc :body ⦃
+  ⟨when :cond ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_INT⟩
+        :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next node_idx⟧⟩⟩⟩
+  ⟨let :name v :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field ival⟩⟩
+  ⟨new :type ParseRes :fields ⟦:ok true :val v :next node_idx⟧⟩
+⦄⟩
+
+⟨fn :name json_get_bool :params ⟦(doc JsonDoc) (node_idx i32) (fallback bool)⟧ :ret bool :effects pure :body ⦃
+  ⟨when :cond ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_BOOL⟩
+        :then ⟨return :val fallback⟩⟩
+  ⟨≠ ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field ival⟩ 0⟩
+⦄⟩
+
+⟨fn :name json_str_eq :params ⟦(doc JsonDoc) (node_idx i32) (target Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨when :cond ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_STR⟩
+        :then ⟨return :val false⟩⟩
+  ⟨let :name sid :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field str_id⟩⟩
+  ⟨let :name strings :type List<Bytes> :val ⟨get :val doc :field strings⟩⟩
+  ⟨when :cond ⟨∨ ⟨< sid 0⟩ ⟨≥ sid ⟨list_len :list strings⟩⟩⟩
+        :then ⟨return :val false⟩⟩
+  ⟨call :fn bytes_eq :args ⟦:a ⟨list_get :list strings :idx sid⟩ :b target⟧⟩
+⦄⟩
+
+⟨fn :name json_container_len :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name k :type i32 :val ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨≠ k JSON_ARRAY⟩ ⟨≠ k JSON_OBJECT⟩⟩
+        :then ⟨return :val -1⟩⟩
+  ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field count⟩
+⦄⟩
+
+⟨fn :name json_obj_get :params ⟦(doc JsonDoc) (node_idx i32) (key Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_OBJECT⟩
+        :then ⟨return :val -1⟩⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨let :name strings :type List<Bytes> :val ⟨get :val doc :field strings⟩⟩
+  ⟨let :name eidx :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field head⟩⟩
+  ⟨while :cond ⟨≥ eidx 0⟩ :body ⦃
+    ⟨let :name e :type JsonEntry :val ⟨list_get :list entries :idx eidx⟩⟩
+    ⟨let :name kid :type i32 :val ⟨get :val e :field key_id⟩⟩
+    ⟨when :cond ⟨∧ ⟨≥ kid 0⟩ ⟨< kid ⟨list_len :list strings⟩⟩ ⟨call :fn bytes_eq :args ⟦:a ⟨list_get :list strings :idx kid⟩ :b key⟧⟩⟩
+          :then ⟨return :val ⟨get :val e :field val_idx⟩⟩⟩
+    ⟨≔ :var eidx :val ⟨get :val e :field next⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name json_arr_get :params ⟦(doc JsonDoc) (node_idx i32) (index i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨∨ ⟨< index 0⟩ ⟨≠ ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩ JSON_ARRAY⟩⟩
+        :then ⟨return :val -1⟩⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨let :name eidx :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field head⟩⟩
+  ⟨let :name pos :type i32 :val 0⟩
+  ⟨while :cond ⟨≥ eidx 0⟩ :body ⦃
+    ⟨let :name e :type JsonEntry :val ⟨list_get :list entries :idx eidx⟩⟩
+    ⟨when :cond ⟨≡ pos index⟩ :then ⟨return :val ⟨get :val e :field val_idx⟩⟩⟩
+    ⟨≔ :var pos :val ⟨+ pos 1⟩⟩
+    ⟨≔ :var eidx :val ⟨get :val e :field next⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name json_node_count :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name k :type i32 :val ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩⟩
+  ⟨when :cond ⟨< k 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨when :cond ⟨∧ ⟨≠ k JSON_ARRAY⟩ ⟨≠ k JSON_OBJECT⟩⟩ :then ⟨return :val 1⟩⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨let :name eidx :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field head⟩⟩
+  ⟨let :name total :type i32 :val 1⟩
+  ⟨while :cond ⟨≥ eidx 0⟩ :body ⦃
+    ⟨let :name e :type JsonEntry :val ⟨list_get :list entries :idx eidx⟩⟩
+    ⟨≔ :var total :val ⟨+ total ⟨call :fn json_node_count :args ⟦:doc doc :node_idx ⟨get :val e :field val_idx⟩⟧⟩⟩⟩
+    ⟨≔ :var eidx :val ⟨get :val e :field next⟩⟩
+  ⦄⟩
+  total
+⦄⟩
+
+⟨fn :name json_max_depth :params ⟦(doc JsonDoc) (node_idx i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name k :type i32 :val ⟨call :fn json_node_kind :args ⟦:doc doc :node_idx node_idx⟧⟩⟩
+  ⟨when :cond ⟨< k 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨when :cond ⟨∧ ⟨≠ k JSON_ARRAY⟩ ⟨≠ k JSON_OBJECT⟩⟩ :then ⟨return :val 1⟩⟩
+  ⟨let :name entries :type List<JsonEntry> :val ⟨get :val doc :field entries⟩⟩
+  ⟨let :name eidx :type i32 :val ⟨get :val ⟨list_get :list ⟨get :val doc :field nodes⟩ :idx node_idx⟩ :field head⟩⟩
+  ⟨let :name max_child :type i32 :val 0⟩
+  ⟨while :cond ⟨≥ eidx 0⟩ :body ⦃
+    ⟨let :name e :type JsonEntry :val ⟨list_get :list entries :idx eidx⟩⟩
+    ⟨let :name cd :type i32 :val ⟨call :fn json_max_depth :args ⟦:doc doc :node_idx ⟨get :val e :field val_idx⟩⟧⟩⟩
+    ⟨when :cond ⟨> cd max_child⟩ :then ⟨≔ :var max_child :val cd⟩⟩
+    ⟨≔ :var eidx :val ⟨get :val e :field next⟩⟩
+  ⦄⟩
+  ⟨+ 1 max_child⟩
+⦄⟩
+
+; ---- Tests ----
+
+⟨test :name test_scalars_and_ws :body ⦃
+  ⟨let :name d_null :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"  null \n\t"⟧⟩⟩
+  ⟨let :name d_true :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"true"⟧⟩⟩
+  ⟨let :name d_false :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b" false "⟧⟩⟩
+  ⟨let :name d_neg :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"  -42\r\n"⟧⟩⟩
+  ⟨let :name d_zero :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"0"⟧⟩⟩
+  ⟨let :name d_str :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"\"hello\""⟧⟩⟩
+  ⟨∧
+    ⟨get :val d_null :field ok⟩
+    ⟨call :fn json_is_null :args ⟦:doc d_null :node_idx ⟨get :val d_null :field root⟩⟧⟩
+    ⟨get :val d_true :field ok⟩
+    ⟨call :fn json_get_bool :args ⟦:doc d_true :node_idx ⟨get :val d_true :field root⟩ :fallback false⟧⟩
+    ⟨get :val d_false :field ok⟩
+    ⟨¬ ⟨call :fn json_get_bool :args ⟦:doc d_false :node_idx ⟨get :val d_false :field root⟩ :fallback true⟧⟩⟩
+    ⟨get :val d_neg :field ok⟩
+    ⟨≡ ⟨call :fn json_get_int :args ⟦:doc d_neg :node_idx ⟨get :val d_neg :field root⟩ :fallback 0⟧⟩ -42⟩
+    ⟨get :val d_zero :field ok⟩
+    ⟨≡ ⟨call :fn json_get_int :args ⟦:doc d_zero :node_idx ⟨get :val d_zero :field root⟩ :fallback 99⟧⟩ 0⟩
+    ⟨get :val d_str :field ok⟩
+    ⟨call :fn json_str_eq :args ⟦:doc d_str :node_idx ⟨get :val d_str :field root⟩ :target b"hello"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_string_escapes :body ⦃
+  ⟨let :name d :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"\"a\\\"b\\\\c\""⟧⟩⟩
+  ⟨∧
+    ⟨get :val d :field ok⟩
+    ⟨call :fn json_str_eq :args ⟦:doc d :node_idx ⟨get :val d :field root⟩ :target b"a\"b\\c"⟧⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_empty_containers :body ⦃
+  ⟨let :name da :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b" [ \n\t ] "⟧⟩⟩
+  ⟨let :name do :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b" { } "⟧⟩⟩
+  ⟨let :name ra :type i32 :val ⟨get :val da :field root⟩⟩
+  ⟨let :name ro :type i32 :val ⟨get :val do :field root⟩⟩
+  ⟨∧
+    ⟨get :val da :field ok⟩
+    ⟨≡ ⟨call :fn json_node_kind :args ⟦:doc da :node_idx ra⟧⟩ JSON_ARRAY⟩
+    ⟨≡ ⟨call :fn json_container_len :args ⟦:doc da :node_idx ra⟧⟩ 0⟩
+    ⟨≡ ⟨call :fn json_node_count :args ⟦:doc da :node_idx ra⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn json_max_depth :args ⟦:doc da :node_idx ra⟧⟩ 1⟩
+    ⟨get :val do :field ok⟩
+    ⟨≡ ⟨call :fn json_node_kind :args ⟦:doc do :node_idx ro⟧⟩ JSON_OBJECT⟩
+    ⟨≡ ⟨call :fn json_container_len :args ⟦:doc do :node_idx ro⟧⟩ 0⟩
+    ⟨≡ ⟨call :fn json_node_count :args ⟦:doc do :node_idx ro⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn json_max_depth :args ⟦:doc do :node_idx ro⟧⟩ 1⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_nested_queries_and_alloc :body ⦃
+  ⟨let :name src :type Bytes :val b"{\"user\": \"ada\", \"ok\": true, \"scores\": [10, -3, {\"bonus\": 7}], \"empty\": null}"⟩
+  ⟨let :name d :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src src⟧⟩⟩
+  ⟨let :name r :type i32 :val ⟨get :val d :field root⟩⟩
+  ⟨let :name scores :type i32 :val ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"scores"⟧⟩⟩
+  ⟨let :name bonus_obj :type i32 :val ⟨call :fn json_arr_get :args ⟦:doc d :node_idx scores :index 2⟧⟩⟩
+  ⟨let :name bonus :type i32 :val ⟨call :fn json_obj_get :args ⟦:doc d :node_idx bonus_obj :key b"bonus"⟧⟩⟩
+  ⟨let :name bonus_res :type ParseRes :val ⟨call :fn json_get_int_res :args ⟦:doc d :node_idx bonus⟧⟩⟩
+  ⟨let :name missing_res :type ParseRes :val ⟨call :fn json_get_int_res :args ⟦:doc d :node_idx ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"user"⟧⟩⟧⟩⟩
+  ⟨∧
+    ⟨get :val d :field ok⟩
+    ⟨call :fn json_str_eq :args ⟦:doc d :node_idx ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"user"⟧⟩ :target b"ada"⟧⟩
+    ⟨call :fn json_get_bool :args ⟦:doc d :node_idx ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"ok"⟧⟩ :fallback false⟧⟩
+    ⟨call :fn json_is_null :args ⟦:doc d :node_idx ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"empty"⟧⟩⟧⟩
+    ⟨≡ ⟨call :fn json_get_int :args ⟦:doc d :node_idx ⟨call :fn json_arr_get :args ⟦:doc d :node_idx scores :index 0⟧⟩ :fallback 0⟧⟩ 10⟩
+    ⟨≡ ⟨call :fn json_get_int :args ⟦:doc d :node_idx ⟨call :fn json_arr_get :args ⟦:doc d :node_idx scores :index 1⟧⟩ :fallback 0⟧⟩ -3⟩
+    ⟨get :val bonus_res :field ok⟩
+    ⟨≡ ⟨get :val bonus_res :field val⟩ 7⟩
+    ⟨¬ ⟨get :val missing_res :field ok⟩⟩
+    ; root(1) + user(1) + ok(1) + scores(1) + 10(1) + -3(1) + {bonus}(1) + 7(1) + empty(1) = 9
+    ⟨≡ ⟨call :fn json_node_count :args ⟦:doc d :node_idx r⟧⟩ 9⟩
+    ; root -> scores -> {bonus} -> 7 => depth 4
+    ⟨≡ ⟨call :fn json_max_depth :args ⟦:doc d :node_idx r⟧⟩ 4⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_missing_and_bounds :body ⦃
+  ⟨let :name d :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"{\"a\": [1, 2]}"⟧⟩⟩
+  ⟨let :name r :type i32 :val ⟨get :val d :field root⟩⟩
+  ⟨let :name a :type i32 :val ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"a"⟧⟩⟩
+  ⟨∧
+    ⟨≡ ⟨call :fn json_obj_get :args ⟦:doc d :node_idx r :key b"nope"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_obj_get :args ⟦:doc d :node_idx a :key b"0"⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_arr_get :args ⟦:doc d :node_idx r :index 0⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_arr_get :args ⟦:doc d :node_idx a :index -1⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_arr_get :args ⟦:doc d :node_idx a :index 2⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_container_len :args ⟦:doc d :node_idx ⟨call :fn json_arr_get :args ⟦:doc d :node_idx a :index 0⟧⟩⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_node_kind :args ⟦:doc d :node_idx 99⟧⟩ -1⟩
+    ⟨≡ ⟨call :fn json_get_int :args ⟦:doc d :node_idx a :fallback -77⟧⟩ -77⟩
+    ⟨≡ ⟨call :fn json_get_bool :args ⟦:doc d :node_idx a :fallback true⟧⟩ true⟩
+    ⟨¬ ⟨call :fn json_str_eq :args ⟦:doc d :node_idx a :target b"x"⟧⟩⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_malformed_inputs :body ⦃
+  ⟨let :name m1 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b""⟧⟩⟩
+  ⟨let :name m2 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"\"unclosed"⟧⟩⟩
+  ⟨let :name m3 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"[1, 2"⟧⟩⟩
+  ⟨let :name m4 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"{\"a\": 1"⟧⟩⟩
+  ⟨let :name m5 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"{\"a\" 1}"⟧⟩⟩
+  ⟨let :name m6 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"[1 2]"⟧⟩⟩
+  ⟨let :name m7 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"[1, 2,]"⟧⟩⟩
+  ⟨let :name m8 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"{\"a\": 1,}"⟧⟩⟩
+  ⟨let :name m9 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"true false"⟧⟩⟩
+  ⟨let :name m10 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"-"⟧⟩⟩
+  ⟨let :name m11 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"xyz"⟧⟩⟩
+  ⟨let :name m12 :type JsonDoc :val ⟨call :fn json_parse :args ⟦:src b"\"bad\\nesc\""⟧⟩⟩
+  ⟨∧
+    ⟨¬ ⟨get :val m1 :field ok⟩⟩
+    ⟨¬ ⟨get :val m2 :field ok⟩⟩
+    ⟨¬ ⟨get :val m3 :field ok⟩⟩
+    ⟨¬ ⟨get :val m4 :field ok⟩⟩
+    ⟨¬ ⟨get :val m5 :field ok⟩⟩
+    ⟨¬ ⟨get :val m6 :field ok⟩⟩
+    ⟨¬ ⟨get :val m7 :field ok⟩⟩
+    ⟨¬ ⟨get :val m8 :field ok⟩⟩
+    ⟨¬ ⟨get :val m9 :field ok⟩⟩
+    ⟨¬ ⟨get :val m10 :field ok⟩⟩
+    ⟨¬ ⟨get :val m11 :field ok⟩⟩
+    ⟨¬ ⟨get :val m12 :field ok⟩⟩
+  ⟩
+⦄ :expect true⟩

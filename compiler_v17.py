@@ -5,7 +5,7 @@ Phase 4 Compiler:
 - `struct` record types with labeled `new`, `get`, `set` (zero uninitialized fields)
 - Unicode delimiters ⟨ ⟩, ⟦ ⟧, ⦃ ⦄, ( ) and operators ≡ ≠ ≤ ≥ ∧ ∨ ¬ ≔
 - Flat `let` inside ⦃ ... ⦄, `Unit` type, 32-bit hex `0x..` and ASCII char `'a'` literals
-- Effect system (`pure` vs `mem`)
+- Effect system (`pure ⊆ alloc ⊆ mem`)
 - Bounds-checked `Bytes` + auto-growing `ByteVec`
 - Top-level `⟨test :name ... :body ... :expect ...⟩`
 """
@@ -49,7 +49,8 @@ class Token:
 
 class CompileError(Exception):
     def __init__(self, code: str, message: str, line: int, col: int,
-                 expected: Optional[str] = None, actual: Optional[str] = None):
+                 expected: Optional[str] = None, actual: Optional[str] = None,
+                 ast_path: Optional[str] = None):
         super().__init__(message)
         self.payload: Dict[str, Any] = {
             "ok": False,
@@ -64,6 +65,8 @@ class CompileError(Exception):
             self.payload["error"]["expected"] = expected
         if actual is not None:
             self.payload["error"]["actual"] = actual
+        if ast_path is not None:
+            self.payload["error"]["ast_path"] = ast_path
 
 
 def tokenize(src: str) -> List[Token]:
@@ -308,7 +311,8 @@ def extract_labeled_args(items: List[Any], line: int, col: int, required: List[s
 
 
 BASE_TYPES = {'i32', 'bool', 'Bytes', 'ByteVec', 'Unit'}
-VALID_EFFECTS = {'pure', 'mem'}
+VALID_EFFECTS = {'pure', 'alloc', 'mem'}
+EFFECT_RANK = {'pure': 0, 'alloc': 1, 'mem': 2}
 
 BIN_OPS = {
     '+': (('i32', 'i32'), 'i32', 0x6a),
@@ -532,7 +536,7 @@ def check_and_compile(src: str, base_dir: str = '.') -> Tuple[bytes, List[str]]:
 
             eff_node = args[':effects']
             if not isinstance(eff_node, Atom) or eff_node.value not in VALID_EFFECTS:
-                raise CompileError("E_UNKNOWN_EFFECT", f"Effects must be 'pure' or 'mem'", eff_node.line, eff_node.col)
+                raise CompileError("E_UNKNOWN_EFFECT", f"Effects must be 'pure', 'alloc', or 'mem'", eff_node.line, eff_node.col)
 
             sig = FuncSig(name_node.value, params, ret_node.value, eff_node.value, fn_idx, name_node.value)
             funcs[sig.name] = sig
@@ -603,17 +607,30 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
         env[pname] = (idx, ptype)
     extra_locals: List[str] = []
     inferred_scalar_ret: List[Optional[str]] = [None]
+    if sig.name.startswith('__test_val__'):
+        _root_path = f"test[{sig.name[len('__test_val__'):]}].:body"
+    elif sig.name.startswith('__test_exp__'):
+        _root_path = f"test[{sig.name[len('__test_exp__'):]}].:expect"
+    else:
+        _root_path = f"fn[{sig.name}].:body"
+    path_stack: List[str] = [_root_path]
 
     def alloc_local(ty: str) -> int:
         idx = len(sig.params) + len(extra_locals)
         extra_locals.append(ty)
         return idx
 
-    def require_mem(node: Any, op_name: str):
-        if sig.effects != 'mem':
+    def require_effect(node: Any, op_name: str, needed: str):
+        if EFFECT_RANK[sig.effects] < EFFECT_RANK[needed]:
             raise CompileError("E_EFFECT_VIOLATION",
-                               f"'{op_name}' requires :effects mem, but '{sig.name}' is declared pure",
-                               node.line, node.col, expected='mem', actual=sig.effects)
+                               f"'{op_name}' requires :effects {needed} (or higher), but '{sig.name}' is declared {sig.effects}",
+                               node.line, node.col, expected=needed, actual=sig.effects)
+
+    def require_alloc(node: Any, op_name: str):
+        require_effect(node, op_name, 'alloc')
+
+    def require_mem(node: Any, op_name: str):
+        require_effect(node, op_name, 'mem')
 
     block_depth = 0
     loop_stack: List[int] = []  # stores depth of the enclosing while/loop's inner `loop`
@@ -629,6 +646,35 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
         return None
 
     def emit(node: Any, cur_env: Dict[str, Tuple[int, str]]) -> Tuple[str, bytes]:
+        try:
+            if (isinstance(node, Form) and node.kind == 'ANGLE' and node.items
+                    and isinstance(node.items[0], Atom) and node.items[0].kind == 'IDENT'):
+                op_name = node.items[0].value
+                seg = op_name
+                if op_name == 'call':
+                    for j in range(1, len(node.items) - 1):
+                        if (isinstance(node.items[j], Atom) and node.items[j].kind == 'KEYWORD'
+                                and node.items[j].value == ':fn'
+                                and isinstance(node.items[j + 1], Atom)
+                                and node.items[j + 1].kind == 'IDENT'):
+                            seg = f"call[{node.items[j + 1].value}]"
+                            break
+                path_stack.append(seg)
+                try:
+                    return _emit_inner(node, cur_env)
+                except CompileError as _ce:
+                    if 'ast_path' not in _ce.payload.get('error', {}):
+                        _ce.payload['error']['ast_path'] = '.'.join(path_stack)
+                    raise
+                finally:
+                    path_stack.pop()
+            return _emit_inner(node, cur_env)
+        except CompileError as _ce:
+            if 'ast_path' not in _ce.payload.get('error', {}):
+                _ce.payload['error']['ast_path'] = '.'.join(path_stack)
+            raise
+
+    def _emit_inner(node: Any, cur_env: Dict[str, Tuple[int, str]]) -> Tuple[str, bytes]:
         nonlocal block_depth
         if isinstance(node, Atom):
             if node.kind == 'INT':
@@ -660,34 +706,42 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             last_ty = 'Unit'
             for i, stmt in enumerate(node.items):
                 is_last = (i == len(node.items) - 1)
-                if (isinstance(stmt, Form) and stmt.kind == 'ANGLE' and stmt.items
-                        and isinstance(stmt.items[0], Atom) and stmt.items[0].kind == 'IDENT'
-                        and stmt.items[0].value == 'let'):
-                    args = extract_labeled_args(stmt.items[1:], stmt.line, stmt.col,
-                                                [':name', ':type', ':val'], optional=[':in'])
-                    if ':in' not in args:
-                        if is_last:
-                            raise CompileError("E_SYNTAX", "Flat 'let' without ':in' cannot be the last item in ⦃...⦄", stmt.line, stmt.col)
-                        vn, vt = args[':name'], args[':type']
-                        if not isinstance(vn, Atom) or vn.kind != 'IDENT':
-                            raise CompileError("E_SYNTAX", ":name must be identifier", vn.line, vn.col)
-                        if not isinstance(vt, Atom) or not is_valid_type(vt.value, valid_types, allow_unit=False):
-                            raise CompileError("E_UNKNOWN_TYPE", f"Invalid type '{getattr(vt, 'value', vt)}'", vt.line, vt.col)
-                        it, ic = emit(args[':val'], block_env)
-                        if it != vt.value:
-                            raise CompileError("E_TYPE_MISMATCH", f"Initializer for '{vn.value}'", args[':val'].line, args[':val'].col, expected=vt.value, actual=it)
-                        idx = alloc_local(vt.value)
-                        block_env[vn.value] = (idx, vt.value)
-                        code.extend(ic)
-                        code.append(0x21)
-                        code.extend(encode_uleb128(idx))
-                        continue
+                path_stack.append(f"[{i}]")
+                try:
+                    if (isinstance(stmt, Form) and stmt.kind == 'ANGLE' and stmt.items
+                            and isinstance(stmt.items[0], Atom) and stmt.items[0].kind == 'IDENT'
+                            and stmt.items[0].value == 'let'):
+                        args = extract_labeled_args(stmt.items[1:], stmt.line, stmt.col,
+                                                    [':name', ':type', ':val'], optional=[':in'])
+                        if ':in' not in args:
+                            if is_last:
+                                raise CompileError("E_SYNTAX", "Flat 'let' without ':in' cannot be the last item in ⦃...⦄", stmt.line, stmt.col)
+                            vn, vt = args[':name'], args[':type']
+                            if not isinstance(vn, Atom) or vn.kind != 'IDENT':
+                                raise CompileError("E_SYNTAX", ":name must be identifier", vn.line, vn.col)
+                            path_stack.append(f"let[{vn.value}]")
+                            try:
+                                if not isinstance(vt, Atom) or not is_valid_type(vt.value, valid_types, allow_unit=False):
+                                    raise CompileError("E_UNKNOWN_TYPE", f"Invalid type '{getattr(vt, 'value', vt)}'", vt.line, vt.col)
+                                it, ic = emit(args[':val'], block_env)
+                                if it != vt.value:
+                                    raise CompileError("E_TYPE_MISMATCH", f"Initializer for '{vn.value}'", args[':val'].line, args[':val'].col, expected=vt.value, actual=it)
+                            finally:
+                                path_stack.pop()
+                            idx = alloc_local(vt.value)
+                            block_env[vn.value] = (idx, vt.value)
+                            code.extend(ic)
+                            code.append(0x21)
+                            code.extend(encode_uleb128(idx))
+                            continue
 
-                st, sc = emit(stmt, block_env)
-                code.extend(sc)
-                if not is_last and st not in ('Unit', '⊥'):
-                    code.append(0x1a)
-                last_ty = st
+                    st, sc = emit(stmt, block_env)
+                    code.extend(sc)
+                    if not is_last and st not in ('Unit', '⊥'):
+                        code.append(0x1a)
+                    last_ty = st
+                finally:
+                    path_stack.pop()
             return last_ty, bytes(code)
 
         if not isinstance(node, Form) or node.kind != 'ANGLE' or not node.items:
@@ -1002,7 +1056,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
 
         # --- Structs: new / get / set ---
         if op == 'new':
-            require_mem(node, 'new')
+            require_alloc(node, 'new')
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':type', ':fields'])
             tnode, fform = args[':type'], args[':fields']
             if not isinstance(tnode, Atom) or tnode.value not in structs:
@@ -1059,7 +1113,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
 
         # --- Fixed Bytes ---
         if op == 'bytes_new':
-            require_mem(node, 'bytes_new')
+            require_alloc(node, 'bytes_new')
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':len'])
             lt, lc = emit(args[':len'], cur_env)
             if lt != 'i32':
@@ -1125,7 +1179,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
 
         # --- Auto-growing ByteVec ---
         if op == 'vec_new':
-            require_mem(node, 'vec_new')
+            require_alloc(node, 'vec_new')
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':cap'])
             ct, cc = emit(args[':cap'], cur_env)
             if ct != 'i32':
@@ -1205,7 +1259,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
 
         # --- Generic auto-growing List<T> ---
         if op == 'list_new':
-            require_mem(node, 'list_new')
+            require_alloc(node, 'list_new')
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':elem', ':cap'])
             en = args[':elem']
             if not isinstance(en, Atom) or not is_valid_type(en.value, valid_types, allow_unit=False):
@@ -1350,10 +1404,10 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             if not isinstance(fn_node, Atom) or fn_node.kind != 'IDENT' or fn_node.value not in funcs:
                 raise CompileError("E_UNDEFINED_FN", f"Unknown function '{getattr(fn_node, 'value', fn_node)}'", fn_node.line, fn_node.col)
             callee = funcs[fn_node.value]
-            if callee.effects == 'mem' and sig.effects == 'pure':
+            if EFFECT_RANK[callee.effects] > EFFECT_RANK[sig.effects]:
                 raise CompileError("E_EFFECT_VIOLATION",
-                                   f"Pure function '{sig.name}' cannot call mem function '{callee.name}'",
-                                   node.line, node.col, expected='pure', actual='mem')
+                                   f"Function '{sig.name}' (:effects {sig.effects}) cannot call '{callee.name}' (:effects {callee.effects})",
+                                   node.line, node.col, expected=sig.effects, actual=callee.effects)
             if not isinstance(args_form, Form) or args_form.kind != 'BRACK':
                 raise CompileError("E_SYNTAX", ":args must be ⟦...⟧", args_form.line, args_form.col)
             req_labels = [f":{pname}" for pname, _ in callee.params]

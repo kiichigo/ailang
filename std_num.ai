@@ -37,7 +37,7 @@
   acc
 ⦄⟩
 
-⟨fn :name parse_u32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+⟨fn :name parse_u32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects alloc :body ⦃
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
   ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
         :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
@@ -55,7 +55,7 @@
   ⟨new :type ParseRes :fields ⟦:ok true :val acc :next i⟧⟩
 ⦄⟩
 
-⟨fn :name parse_i32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+⟨fn :name parse_i32_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects alloc :body ⦃
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
   ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
         :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩
@@ -126,7 +126,7 @@
   ⟧ :else -1⟩
 ⦄⟩
 
-⟨fn :name parse_int_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects mem :body ⦃
+⟨fn :name parse_int_res :params ⟦(src Bytes) (offset i32)⟧ :ret ParseRes :effects alloc :body ⦃
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
   ⟨when :cond ⟨∨ ⟨< offset 0⟩ ⟨≥ offset n⟩⟩
         :then ⟨return :val ⟨new :type ParseRes :fields ⟦:ok false :val 0 :next offset⟧⟩⟩⟩

@@ -1,0 +1,50 @@
+; Phase 32: 3-tier effect system (pure ⊆ alloc ⊆ mem) tests
+⟨import :path b"std_num.ai"⟩
+
+⟨struct :name Pair :fields ⟦(a i32) (b i32)⟧⟩
+
+⟨fn :name add_pure :params ⟦(x i32) (y i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨+ x y⟩
+⦄⟩
+
+⟨fn :name make_pair_alloc :params ⟦(x i32) (y i32)⟧ :ret Pair :effects alloc :body ⦃
+  ⟨let :name s :type i32 :val ⟨call :fn add_pure :args ⟦:x x :y y⟧⟩⟩
+  ⟨new :type Pair :fields ⟦:a s :b ⟨- x y⟩⟧⟩
+⦄⟩
+
+⟨fn :name call_alloc_from_alloc :params ⟦(src Bytes)⟧ :ret i32 :effects alloc :body ⦃
+  ⟨let :name r :type ParseRes :val ⟨call :fn parse_int_res :args ⟦:src src :offset 0⟧⟩⟩
+  ⟨let :name p :type Pair :val ⟨call :fn make_pair_alloc :args ⟦:x ⟨get :val r :field val⟩ :y 10⟧⟩⟩
+  ⟨get :val p :field a⟩
+⦄⟩
+
+⟨fn :name alloc_buffers_only :params ⟦(n i32)⟧ :ret i32 :effects alloc :body ⦃
+  ⟨let :name b :type Bytes :val ⟨bytes_new :len n⟩⟩
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap n⟩⟩
+  ⟨let :name l :type List<i32> :val ⟨list_new :elem i32 :cap n⟩⟩
+  ⟨+ ⟨bytes_len :buf b⟩ ⟨+ ⟨vec_len :vec v⟩ ⟨list_len :list l⟩⟩⟩
+⦄⟩
+
+⟨fn :name mutate_in_mem :params ⟦(p Pair) (v i32)⟧ :ret i32 :effects mem :body ⦃
+  ⟨set :val p :field a :to v⟩
+  ⟨let :name q :type Pair :val ⟨call :fn make_pair_alloc :args ⟦:x v :y 1⟧⟩⟩
+  ⟨+ ⟨get :val p :field a⟩ ⟨get :val q :field b⟩⟩
+⦄⟩
+
+⟨test :name test_alloc_calls_pure_and_new :body ⦃
+  ⟨let :name p :type Pair :val ⟨call :fn make_pair_alloc :args ⟦:x 7 :y 3⟧⟩⟩
+  ⟨+ ⟨* ⟨get :val p :field a⟩ 100⟩ ⟨get :val p :field b⟩⟩
+⦄ :expect 1004⟩
+
+⟨test :name test_alloc_calls_std_num_alloc :body ⦃
+  ⟨call :fn call_alloc_from_alloc :args ⟦:src b"32"⟧⟩
+⦄ :expect 42⟩
+
+⟨test :name test_alloc_buffers_only :body ⦃
+  ⟨call :fn alloc_buffers_only :args ⟦:n 4⟧⟩
+⦄ :expect 4⟩
+
+⟨test :name test_mem_calls_alloc_and_mutates :body ⦃
+  ⟨let :name p :type Pair :val ⟨call :fn make_pair_alloc :args ⟦:x 5 :y 2⟧⟩⟩
+  ⟨call :fn mutate_in_mem :args ⟦:p p :v 10⟧⟩
+⦄ :expect 19⟩
