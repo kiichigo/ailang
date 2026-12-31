@@ -161,19 +161,8 @@
   ⟩
 ⦄ :expect true⟩
 
-⟨fn :name bytes_slice_copy :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret Bytes :effects mem :body ⦃
-  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
-  ⟨let :name s :type i32 :val ⟨if :cond ⟨< start 0⟩ :then 0 :else start⟩⟩
-  ⟨let :name e :type i32 :val ⟨if :cond ⟨> end n⟩ :then n :else end⟩⟩
-  ⟨when :cond ⟨≥ s e⟩ :then ⟨return :val ⟨bytes_new :len 0⟩⟩⟩
-  ⟨let :name len :type i32 :val ⟨- e s⟩⟩
-  ⟨let :name dst :type Bytes :val ⟨bytes_new :len len⟩⟩
-  ⟨let :name i :type i32 :val 0⟩
-  ⟨while :cond ⟨< i len⟩ :body ⦃
-    ⟨bytes_set :buf dst :idx i :val ⟨bytes_get :buf src :idx ⟨+ s i⟩⟩⟩
-    ⟨≔ :var i :val ⟨+ i 1⟩⟩
-  ⦄⟩
-  dst
+⟨fn :name bytes_slice_copy :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret Bytes :effects alloc :body ⦃
+  ⟨bytes_slice :buf src :start start :end end⟩
 ⦄⟩
 
 ⟨fn :name bytes_eq_range :params ⟦(src Bytes) (start i32) (end i32) (target Bytes)⟧ :ret bool :effects pure :body ⦃
@@ -257,21 +246,8 @@
   ⟩
 ⦄ :expect true⟩
 
-⟨fn :name bytes_concat :params ⟦(a Bytes) (b Bytes)⟧ :ret Bytes :effects mem :body ⦃
-  ⟨let :name na :type i32 :val ⟨bytes_len :buf a⟩⟩
-  ⟨let :name nb :type i32 :val ⟨bytes_len :buf b⟩⟩
-  ⟨let :name dst :type Bytes :val ⟨bytes_new :len ⟨+ na nb⟩⟩⟩
-  ⟨let :name i :type i32 :val 0⟩
-  ⟨while :cond ⟨< i na⟩ :body ⦃
-    ⟨bytes_set :buf dst :idx i :val ⟨bytes_get :buf a :idx i⟩⟩
-    ⟨≔ :var i :val ⟨+ i 1⟩⟩
-  ⦄⟩
-  ⟨let :name j :type i32 :val 0⟩
-  ⟨while :cond ⟨< j nb⟩ :body ⦃
-    ⟨bytes_set :buf dst :idx ⟨+ na j⟩ :val ⟨bytes_get :buf b :idx j⟩⟩
-    ⟨≔ :var j :val ⟨+ j 1⟩⟩
-  ⦄⟩
-  dst
+⟨fn :name bytes_concat :params ⟦(a Bytes) (b Bytes)⟧ :ret Bytes :effects alloc :body ⦃
+  ⟨bytes_cat :a a :b b⟩
 ⦄⟩
 
 ⟨fn :name bytes_cmp :params ⟦(a Bytes) (b Bytes)⟧ :ret i32 :effects pure :body ⦃
@@ -308,7 +284,7 @@
   -1
 ⦄⟩
 
-⟨fn :name bytes_trim :params ⟦(src Bytes)⟧ :ret Bytes :effects mem :body ⦃
+⟨fn :name bytes_trim :params ⟦(src Bytes)⟧ :ret Bytes :effects alloc :body ⦃
   ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
   ⟨let :name s :type i32 :val ⟨call :fn skip_ws :args ⟦:src src :offset 0⟧⟩⟩
   ⟨let :name e :type i32 :val n⟩

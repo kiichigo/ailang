@@ -743,7 +743,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 return expr_arena_depth(n.items[-1], cur_e)
             if n.kind == 'ANGLE' and n.items and isinstance(n.items[0], Atom):
                 h = n.items[0].value
-                if h in ('new', 'bytes_new', 'vec_new', 'vec_to_bytes', 'list_new'):
+                if h in ('new', 'bytes_new', 'bytes_slice', 'bytes_cat', 'vec_new', 'vec_to_bytes', 'list_new'):
                     return len(arena_stack)
                 if h == 'let':
                     a = {}
@@ -1361,6 +1361,92 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' + emit_ensure_heap() +
                 b'\x20' + encode_uleb128(ptr_tmp) + b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +
                 b'\x20' + encode_uleb128(ptr_tmp)
+            )
+            return 'Bytes', code
+
+        if op == 'bytes_slice':
+            require_alloc(node, 'bytes_slice')
+            args = extract_labeled_args(node.items[1:], node.line, node.col, [':buf', ':start', ':end'])
+            bt, bc = emit(args[':buf'], cur_env)
+            st, sc = emit(args[':start'], cur_env)
+            et, ec = emit(args[':end'], cur_env)
+            if bt != 'Bytes':
+                raise CompileError("E_TYPE_MISMATCH", ":buf must be Bytes", args[':buf'].line, args[':buf'].col, expected='Bytes', actual=bt)
+            if st != 'i32':
+                raise CompileError("E_TYPE_MISMATCH", ":start must be i32", args[':start'].line, args[':start'].col, expected='i32', actual=st)
+            if et != 'i32':
+                raise CompileError("E_TYPE_MISMATCH", ":end must be i32", args[':end'].line, args[':end'].col, expected='i32', actual=et)
+            b_tmp, s_tmp, e_tmp, blen_tmp, out_len, dst_tmp, i_tmp = (alloc_local('i32') for _ in range(7))
+            code = (
+                bc + b'\x22' + encode_uleb128(b_tmp) +
+                b'\x28\x02\x00\x21' + encode_uleb128(blen_tmp) +
+                sc + b'\x21' + encode_uleb128(s_tmp) +
+                ec + b'\x21' + encode_uleb128(e_tmp) +
+                # clamp s to [0, blen]
+                b'\x20' + encode_uleb128(s_tmp) + b'\x41\x00\x48\x04\x40\x41\x00\x21' + encode_uleb128(s_tmp) + b'\x0b' +
+                b'\x20' + encode_uleb128(s_tmp) + b'\x20' + encode_uleb128(blen_tmp) + b'\x4a\x04\x40\x20' + encode_uleb128(blen_tmp) + b'\x21' + encode_uleb128(s_tmp) + b'\x0b' +
+                # clamp e to [0, blen]
+                b'\x20' + encode_uleb128(e_tmp) + b'\x41\x00\x48\x04\x40\x41\x00\x21' + encode_uleb128(e_tmp) + b'\x0b' +
+                b'\x20' + encode_uleb128(e_tmp) + b'\x20' + encode_uleb128(blen_tmp) + b'\x4a\x04\x40\x20' + encode_uleb128(blen_tmp) + b'\x21' + encode_uleb128(e_tmp) + b'\x0b' +
+                # out_len = (e > s) ? (e - s) : 0
+                b'\x20' + encode_uleb128(e_tmp) + b'\x20' + encode_uleb128(s_tmp) + b'\x4a\x04\x7f' +
+                b'\x20' + encode_uleb128(e_tmp) + b'\x20' + encode_uleb128(s_tmp) + b'\x6b' +
+                b'\x05\x41\x00\x0b\x21' + encode_uleb128(out_len) +
+                # allocate dst_tmp with 4 + out_len bytes
+                b'\x23\x00\x22' + encode_uleb128(dst_tmp) +
+                b'\x41\x04\x6a' + b'\x20' + encode_uleb128(out_len) + b'\x6a\x24\x00' + emit_ensure_heap() +
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(out_len) + b'\x36\x02\x00' +
+                # copy loop
+                b'\x41\x00\x21' + encode_uleb128(i_tmp) +
+                b'\x02\x40\x03\x40' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x20' + encode_uleb128(out_len) + b'\x4e\x0d\x01' +
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a' +
+                b'\x20' + encode_uleb128(b_tmp) + b'\x20' + encode_uleb128(s_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a\x6a\x2d\x00\x04' +
+                b'\x3a\x00\x04' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x41\x01\x6a\x21' + encode_uleb128(i_tmp) +
+                b'\x0c\x00\x0b\x0b' +
+                b'\x20' + encode_uleb128(dst_tmp)
+            )
+            return 'Bytes', code
+
+        if op == 'bytes_cat':
+            require_alloc(node, 'bytes_cat')
+            args = extract_labeled_args(node.items[1:], node.line, node.col, [':a', ':b'])
+            at, ac = emit(args[':a'], cur_env)
+            bt, bc = emit(args[':b'], cur_env)
+            if at != 'Bytes':
+                raise CompileError("E_TYPE_MISMATCH", ":a must be Bytes", args[':a'].line, args[':a'].col, expected='Bytes', actual=at)
+            if bt != 'Bytes':
+                raise CompileError("E_TYPE_MISMATCH", ":b must be Bytes", args[':b'].line, args[':b'].col, expected='Bytes', actual=bt)
+            a_tmp, b_tmp, la_tmp, lb_tmp, tot_tmp, dst_tmp, i_tmp = (alloc_local('i32') for _ in range(7))
+            code = (
+                ac + b'\x22' + encode_uleb128(a_tmp) +
+                b'\x28\x02\x00\x21' + encode_uleb128(la_tmp) +
+                bc + b'\x22' + encode_uleb128(b_tmp) +
+                b'\x28\x02\x00\x21' + encode_uleb128(lb_tmp) +
+                b'\x20' + encode_uleb128(la_tmp) + b'\x20' + encode_uleb128(lb_tmp) + b'\x6a\x21' + encode_uleb128(tot_tmp) +
+                b'\x23\x00\x22' + encode_uleb128(dst_tmp) +
+                b'\x41\x04\x6a' + b'\x20' + encode_uleb128(tot_tmp) + b'\x6a\x24\x00' + emit_ensure_heap() +
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(tot_tmp) + b'\x36\x02\x00' +
+                # copy a
+                b'\x41\x00\x21' + encode_uleb128(i_tmp) +
+                b'\x02\x40\x03\x40' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x20' + encode_uleb128(la_tmp) + b'\x4e\x0d\x01' +
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a' +
+                b'\x20' + encode_uleb128(a_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a\x2d\x00\x04' +
+                b'\x3a\x00\x04' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x41\x01\x6a\x21' + encode_uleb128(i_tmp) +
+                b'\x0c\x00\x0b\x0b' +
+                # copy b
+                b'\x41\x00\x21' + encode_uleb128(i_tmp) +
+                b'\x02\x40\x03\x40' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x20' + encode_uleb128(lb_tmp) + b'\x4e\x0d\x01' +
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(la_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a\x6a' +
+                b'\x20' + encode_uleb128(b_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a\x2d\x00\x04' +
+                b'\x3a\x00\x04' +
+                b'\x20' + encode_uleb128(i_tmp) + b'\x41\x01\x6a\x21' + encode_uleb128(i_tmp) +
+                b'\x0c\x00\x0b\x0b' +
+                b'\x20' + encode_uleb128(dst_tmp)
             )
             return 'Bytes', code
 

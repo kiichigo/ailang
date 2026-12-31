@@ -1,4 +1,4 @@
-# AI-Lang (Phase 40) Specification
+# AI-Lang (Phase 41) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -57,15 +57,15 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `skip_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_alnum`, else `-1`)
 - `skip_ident_keyword`: `⟦(src Bytes) (offset i32) (kw Bytes)⟧ -> i32` (`pure`; matches `kw` only if followed by EOF or non-`is_ident_cont`, else `-1`)
 - `find_byte`: `⟦(src Bytes) (offset i32) (target i32)⟧ -> i32` (`pure`; returns index of first matching byte or `-1`)
-- `bytes_slice_copy`: `⟦(src Bytes) (start i32) (end i32)⟧ -> Bytes` (`mem`; allocates a copy of `[start, end)`, clamped to bounds; empty if `start >= end`)
+- `bytes_slice_copy`: `⟦(src Bytes) (start i32) (end i32)⟧ -> Bytes` (`alloc`; allocates a copy of `[start, end)`, clamped to bounds; empty if `start >= end`)
 - `bytes_eq_range`: `⟦(src Bytes) (start i32) (end i32) (target Bytes)⟧ -> bool` (`pure`; zero-alloc comparison of `src[start..end]` against `target`)
 - `scan_ident_end`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; scans `[A-Za-z_][A-Za-z0-9_]*` starting at `offset`, returning end index or `offset` if not an identifier start)
 - `skip_ws_prefix`: `⟦(src Bytes) (offset i32) (prefix Bytes)⟧ -> i32` (`pure`; skips ASCII whitespace then matches `prefix`, returning index after `prefix` or `-1`)
 - `skip_ws_and_comments`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; skips ASCII whitespace and `;` line comments to end-of-line/EOF)
-- `bytes_concat`: `⟦(a Bytes) (b Bytes)⟧ -> Bytes` (`mem`; allocates and returns concatenation `a + b`)
+- `bytes_concat`: `⟦(a Bytes) (b Bytes)⟧ -> Bytes` (`alloc`; allocates and returns concatenation `a + b`)
 - `bytes_cmp`: `⟦(a Bytes) (b Bytes)⟧ -> i32` (`pure`; unsigned lexicographical comparison returning `-1`, `0`, or `1`)
 - `bytes_find_sub`: `⟦(src Bytes) (offset i32) (needle Bytes)⟧ -> i32` (`pure`; returns first index of `needle` at or after `offset`, or `-1`; empty needle returns clamped `offset` if `<= len(src)`)
-- `bytes_trim`: `⟦(src Bytes)⟧ -> Bytes` (`mem`; allocates a copy with leading and trailing ASCII whitespace removed)
+- `bytes_trim`: `⟦(src Bytes)⟧ -> Bytes` (`alloc`; allocates a copy with leading and trailing ASCII whitespace removed)
 - `find_byte_in_range`: `⟦(src Bytes) (start i32) (end i32) (target i32)⟧ -> i32` (`pure`; scans clamped `[start, end)` for `target`, returning index or `-1`)
 - `trim_range_start`, `trim_range_end`: `⟦(src Bytes) (start i32) (end i32)⟧ -> i32` (`pure`; zero-alloc leading/trailing whitespace trim within clamped `[start, end)`)
 
@@ -123,7 +123,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - **Labeled operators**: `⟨in_range :val ch :lo '0' :hi '9'⟩`, `⟨mul_div :a a :b b :d d⟩` (`pure`; computes `(a * b) / d` using a signed `i64` widening intermediate and wraps back to `i32`, avoiding intermediate `i32` overflow; traps on `d ≡ 0` or `i64` overflow)
 - **Scoped arena reset**: `⟨with_arena :body ⦃ ... ⦄⟩` (saves bump-allocator pointer before `:body` and restores it on normal exit; `:body` must return `i32`, `bool`, `Unit`, or `⊥` so no heap references can escape as dangling pointers. Early `return`, `break`, and `continue` automatically restore the outermost exited arena mark; returning a heap reference type (normally or via early `return`) OR storing an arena-allocated reference into an outer variable/container (`≔`, `set`, `list_set`, `list_push`) fails statically with `E_ARENA_ESCAPE`.)
 - **Structs (labeled)**: `⟨new :type T :fields ⟦:f1 v1 :f2 v2⟧⟩`, `⟨get :val s :field f⟩`, `⟨set :val s :field f :to x⟩`
-- **`Bytes` (labeled)**: `⟨bytes_new :len n⟩`, `⟨bytes_len :buf b⟩`, `⟨bytes_get :buf b :idx i⟩`, `⟨bytes_set :buf b :idx i :val byte⟩`
+- **`Bytes` (labeled)**: `⟨bytes_new :len n⟩`, `⟨bytes_len :buf b⟩`, `⟨bytes_get :buf b :idx i⟩`, `⟨bytes_set :buf b :idx i :val byte⟩`, `⟨bytes_slice :buf b :start s :end e⟩`, `⟨bytes_cat :a a :b b⟩`
 - **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`, `⟨vec_to_bytes :vec v⟩` (`alloc`; returns a fresh immutable `Bytes` copy of `v`'s contents without mutating `v`)
 - **`List<T>` (labeled)**: `⟨list_new :elem T :cap n⟩`, `⟨list_len :list l⟩`, `⟨list_get :list l :idx i⟩`, `⟨list_set :list l :idx i :val x⟩`, `⟨list_push :list l :val x⟩`, `⟨list_pop :list l⟩`, `⟨list_clear :list l⟩`
 
@@ -138,6 +138,8 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 | `⟨bytes_len :buf b⟩` | `(Bytes) -> i32` | `pure` | Reads header length |
 | `⟨bytes_get :buf b :idx i⟩` | `(Bytes, i32) -> i32` | `pure` | Unsigned `i32.ge_u` check vs `len` (traps OOB); returns `0..255` |
 | `⟨bytes_set :buf b :idx i :val x⟩` | `(Bytes, i32, i32) -> Unit` | `mem` | Unsigned check vs `len` (traps OOB); `i32.store8` truncates `x` to `x & 0xFF` |
+| `⟨bytes_slice :buf b :start s :end e⟩` | `(Bytes, i32, i32) -> Bytes` | `alloc` | Clamps `[s, e)` to `[0, len]`; returns fresh empty `Bytes` if `s ≥ e` |
+| `⟨bytes_cat :a a :b b⟩` | `(Bytes, Bytes) -> Bytes` | `alloc` | Fresh immutable `Bytes` concatenation `a + b` |
 | `⟨vec_new :cap n⟩` | `(i32) -> ByteVec` | `alloc` | `len = 0`; clamps `cap < 8` up to `8` |
 | `⟨vec_len :vec v⟩` | `(ByteVec) -> i32` | `pure` | Reads header length |
 | `⟨vec_get :vec v :idx i⟩` | `(ByteVec, i32) -> i32` | `pure` | Unsigned check vs `len` (traps OOB); returns `0..255` |
@@ -163,7 +165,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>` (rejects ambiguous same-name symbols with `E_AMBIGUOUS_SYMBOL`; emits `compile_ms`/`test_ms`/`elapsed_ms`)
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; exits `1` when any test fails; reports `actual`/`expected` and delimiter mismatch `expected`/`actual`/`open_line`/`open_col`; missing CLI args return JSON `E_BAD_ARGS` with exit `1`)
 
-## Notes & Idioms (Phase 40)
+## Notes & Idioms (Phase 41)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.
