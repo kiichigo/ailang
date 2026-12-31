@@ -1257,6 +1257,33 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
             )
             return 'Unit', code
 
+        if op == 'vec_to_bytes':
+            require_alloc(node, 'vec_to_bytes')
+            args = extract_labeled_args(node.items[1:], node.line, node.col, [':vec'])
+            vt, vc = emit(args[':vec'], cur_env)
+            if vt != 'ByteVec':
+                raise CompileError("E_TYPE_MISMATCH", ":vec must be ByteVec", args[':vec'].line, args[':vec'].col, expected='ByteVec', actual=vt)
+            v_tmp, len_tmp, src_tmp, dst_tmp, i_tmp = (alloc_local('i32') for _ in range(5))
+            code = (
+                vc + b'\x22' + encode_uleb128(v_tmp) +
+                b'\x28\x02\x00\x21' + encode_uleb128(len_tmp) +            # len_tmp = v.len
+                b'\x20' + encode_uleb128(v_tmp) + b'\x28\x02\x08\x21' + encode_uleb128(src_tmp) +  # src_tmp = v.data_ptr
+                b'\x23\x00\x22' + encode_uleb128(dst_tmp) +                # dst_tmp = heap
+                b'\x20' + encode_uleb128(len_tmp) + b'\x36\x02\x00' +     # Bytes.len = len_tmp
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x41\x04\x6a' +     # dst_tmp + 4
+                b'\x20' + encode_uleb128(len_tmp) + b'\x6a\x24\x00' +     # heap = dst_tmp + 4 + len_tmp
+                b'\x41\x00\x21' + encode_uleb128(i_tmp) +                  # i = 0
+                b'\x02\x40\x03\x40' +                                     # block; loop
+                b'\x20' + encode_uleb128(i_tmp) + b'\x20' + encode_uleb128(len_tmp) + b'\x4e\x0d\x01' +  # if i >= len: break
+                b'\x20' + encode_uleb128(dst_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a' +            # dst + i
+                b'\x20' + encode_uleb128(src_tmp) + b'\x20' + encode_uleb128(i_tmp) + b'\x6a\x2d\x00\x00' + # src[i]
+                b'\x3a\x00\x04' +                                          # store8 offset=4
+                b'\x20' + encode_uleb128(i_tmp) + b'\x41\x01\x6a\x21' + encode_uleb128(i_tmp) +          # i += 1
+                b'\x0c\x00\x0b\x0b' +                                     # br 0; end loop; end block
+                b'\x20' + encode_uleb128(dst_tmp)
+            )
+            return 'Bytes', code
+
         # --- Generic auto-growing List<T> ---
         if op == 'list_new':
             require_alloc(node, 'list_new')

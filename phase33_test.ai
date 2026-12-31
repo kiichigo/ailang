@@ -1,0 +1,34 @@
+; Phase 33: vec_to_bytes built-in (alloc rank) tests
+⟨import :path b"std_bytes.ai"⟩
+
+⟨fn :name snapshot_vec :params ⟦(v ByteVec)⟧ :ret Bytes :effects alloc :body ⦃
+  ⟨vec_to_bytes :vec v⟩
+⦄⟩
+
+⟨test :name test_vec_to_bytes_empty :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 4⟩⟩
+  ⟨let :name b :type Bytes :val ⟨call :fn snapshot_vec :args ⟦:v v⟧⟩⟩
+  ⟨≡ ⟨bytes_len :buf b⟩ 0⟩
+⦄ :expect true⟩
+
+⟨test :name test_vec_to_bytes_copy_independent :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 2⟩⟩
+  ⟨vec_push :vec v :val 'h'⟩
+  ⟨vec_push :vec v :val 'i'⟩
+  ⟨let :name b1 :type Bytes :val ⟨call :fn snapshot_vec :args ⟦:v v⟧⟩⟩
+  ⟨vec_push :vec v :val '!'⟩
+  ⟨let :name b2 :type Bytes :val ⟨call :fn snapshot_vec :args ⟦:v v⟧⟩⟩
+  ⟨∧ ⟨call :fn bytes_eq :args ⟦:a b1 :b b"hi"⟧⟩
+     ⟨call :fn bytes_eq :args ⟦:a b2 :b b"hi!"⟧⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_vec_to_bytes_grow_beyond_cap :body ⦃
+  ⟨let :name v :type ByteVec :val ⟨vec_new :cap 2⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i 12⟩ :body ⦃
+    ⟨vec_push :vec v :val ⟨+ 'a' i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name b :type Bytes :val ⟨vec_to_bytes :vec v⟩⟩
+  ⟨call :fn bytes_eq :args ⟦:a b :b b"abcdefghijkl"⟧⟩
+⦄ :expect true⟩

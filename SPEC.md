@@ -1,4 +1,4 @@
-# AI-Lang (Phase 32) Specification
+# AI-Lang (Phase 33) Specification
 
 A safe, zero-ambiguity programming language designed for AI generation, compiling directly to WebAssembly (`.wasm`).
 
@@ -75,8 +75,8 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `min_i32`, `max_i32`: `⟦(a i32) (b i32)⟧ -> i32` (`pure`)
 - `clamp_i32`: `⟦(x i32) (lo i32) (hi i32)⟧ -> i32` (`pure`)
 - `parse_u32_at`: `⟦(src Bytes) (offset i32)⟧ -> i32` (`pure`; returns `-1` on failure)
-- `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; returns `{ok, val, next}`)
-- `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; supports optional leading `-`)
+- `parse_u32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; returns `{ok, val, next}`; uses 32-bit two's-complement wraparound on overflow, no overflow rejection)
+- `parse_i32_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; supports optional leading `-`; uses 32-bit wraparound, so `-2147483648` yields `INT32_MIN`)
 - `hex_val`: `⟦(ch i32)⟧ -> i32` (`pure`; returns `0..15` for ASCII hex digit or `-1`)
 - `parse_int_res`: `⟦(src Bytes) (offset i32)⟧ -> ParseRes` (`alloc`; decimal/`0x`/`0b`, optional `-`, `_` separators; rejects malformed `1__0`, `10_`, `0x_1`)
 
@@ -123,7 +123,7 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - **Labeled operator**: `⟨in_range :val ch :lo '0' :hi '9'⟩`
 - **Structs (labeled)**: `⟨new :type T :fields ⟦:f1 v1 :f2 v2⟧⟩`, `⟨get :val s :field f⟩`, `⟨set :val s :field f :to x⟩`
 - **`Bytes` (labeled)**: `⟨bytes_new :len n⟩`, `⟨bytes_len :buf b⟩`, `⟨bytes_get :buf b :idx i⟩`, `⟨bytes_set :buf b :idx i :val byte⟩`
-- **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`
+- **`ByteVec` (labeled)**: `⟨vec_new :cap n⟩`, `⟨vec_len :vec v⟩`, `⟨vec_get :vec v :idx i⟩`, `⟨vec_push :vec v :val byte⟩`, `⟨vec_to_bytes :vec v⟩` (`alloc`; returns a fresh immutable `Bytes` copy of `v`'s contents without mutating `v`)
 - **`List<T>` (labeled)**: `⟨list_new :elem T :cap n⟩`, `⟨list_len :list l⟩`, `⟨list_get :list l :idx i⟩`, `⟨list_set :list l :idx i :val x⟩`, `⟨list_push :list l :val x⟩`, `⟨list_pop :list l⟩`, `⟨list_clear :list l⟩`
 
 ## Tooling (`ailang/ai_lsp.py`)
@@ -135,8 +135,9 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
 
-## Notes & Idioms (Phase 32)
+## Notes & Idioms (Phase 33)
 - **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
 - **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
 - **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.
+- **Initializing `Bytes` vs `:effects alloc`**: Writing into a buffer allocated with `bytes_new` via `bytes_set` requires `:effects mem` (since `bytes_set` mutates memory). To construct an immutable `Bytes` from dynamically built bytes inside an `:effects alloc` function, use `⟨vec_to_bytes :vec v⟩`.
 - **AST-path diagnostics**: Semantic/type/effect errors inside functions and tests include `ast_path` (e.g., `fn[demo].:body.[0].let[x].+` or `test[my_t].:body.[0].when.[0].return`) alongside `line`/`col` so tools and AI agents can locate failing nodes without counting lines.
