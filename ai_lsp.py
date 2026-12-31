@@ -74,7 +74,7 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
             if c == "'":
                 # Skip char literal (handles 'a', ''' unescaped, and '\x' escaped like '\'' and '\\')
                 if i + 1 < n and src[i + 1] == '\\':
-                    i += 4
+                    i = min(n, i + 4) if (i + 3 < n and src[i + 3] == "'") else min(n, i + 2)
                 elif i + 2 < n and src[i + 2] == "'":
                     i += 3
                 else:
@@ -353,12 +353,14 @@ def cmd_slice_many(path: str, sym_names: List[str]):
              **({"from": structs_by_name[s]["from"]} if "from" in structs_by_name[s] else {})}
             for s in sorted(ref_structs) if s in structs_by_name
         ]
+        callers = [it["name"] for it in items if sym_name in it.get("calls", []) or sym_name in it.get("structs", [])]
         slices.append({
             "target": target["name"],
             "kind": target["kind"],
             "source": target["text"],
             "callee_signatures": callee_sigs,
             "struct_definitions": struct_defs,
+            "callers": callers,
         })
     ok = len(missing) == 0
     print(json.dumps({"ok": ok, "slices": slices, "missing": missing, "elapsed_ms": _ms(t0)}, ensure_ascii=False, indent=2))
@@ -601,6 +603,12 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
             if snip_items[0]["name"] != sym_name:
                 print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_SYMBOL_MISMATCH", "message": f"Manifest symbol '{sym_name}' does not match snippet name '{snip_items[0]['name']}'"}}, ensure_ascii=False))
                 sys.exit(1)
+        except comp.CompileError as e:
+            e.payload["committed"] = False
+            e.payload["op_index"] = idx
+            e.payload["elapsed_ms"] = _ms(t0)
+            print(json.dumps(e.payload, ensure_ascii=False))
+            sys.exit(1)
         except Exception as e:
             print(json.dumps({"ok": False, "committed": False, "op_index": idx, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
             sys.exit(1)
@@ -841,6 +849,11 @@ def cmd_patch(path: str, ast_path: str, snippet_path: str, wasm_out: str, run_te
         if len(snip_forms) != 1:
             raise ValueError(f"Snippet must contain exactly 1 expression/form, found {len(snip_forms)}")
         snip_node = snip_forms[0]
+    except comp.CompileError as e:
+        e.payload["committed"] = False
+        e.payload["elapsed_ms"] = _ms(t0)
+        print(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(1)
     except Exception as e:
         print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_SNIPPET", "message": str(e)}}, ensure_ascii=False))
         sys.exit(1)
@@ -939,5 +952,5 @@ if __name__ == '__main__':
         _require_args(sys.argv[2:], 2, 'test <file.ai> <out.wasm>')
         cmd_test(sys.argv[2], sys.argv[3])
     else:
-        print(json.dumps({"ok": False, "error": {"code": "E_BAD_ARGS", "message": "Usage: ai_lsp.py [symbols|slice|check|upsert [--no-test]|batch-upsert [--no-test]|patch [--no-test]|serialize|delete|test] ..."}}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": {"code": "E_BAD_ARGS", "message": "Usage: ai_lsp.py [symbols|slice|slice-many|check|upsert [--no-test]|batch-upsert [--no-test]|patch [--no-test]|serialize|delete|test] ..."}}, ensure_ascii=False))
         sys.exit(1)
