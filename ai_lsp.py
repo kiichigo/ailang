@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Set
 
@@ -222,14 +223,49 @@ def extract_top_level_spans(src: str) -> List[Dict[str, Any]]:
     return res
 
 
-def run_wasm_tests(wasm_path: str, test_names: List[str]) -> Dict[str, Any]:
-    if not test_names:
-        return {"all_passed": True, "results": []}
+DEFAULT_TEST_TIMEOUT_SEC = 10.0
+
+
+def _fail_file_not_found(path: str, t0: float, committed: bool = None):
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "elapsed_ms": _ms(t0),
+        "error": {"code": "E_FILE_NOT_FOUND", "message": f"File not found: {path}"},
+    }
+    if committed is not None:
+        payload["committed"] = committed
+    print(json.dumps(payload, ensure_ascii=False))
+    sys.exit(1)
+
+
+def _read_text_or_fail(path: str, t0: float, committed: bool = None) -> str:
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        _fail_file_not_found(path, t0, committed=committed)
+
+
+def _ensure_file_exists(path: str, t0: float):
+    if not os.path.isfile(path):
+        _fail_file_not_found(path, t0)
+
+
+def run_wasm_tests(wasm_path: str, test_names: List[str], timeout: float = DEFAULT_TEST_TIMEOUT_SEC) -> Dict[str, Any]:
     js = """
 const fs = require('fs');
 const wasmPath = process.argv[1];
 const tests = JSON.parse(process.argv[2]);
-WebAssembly.instantiate(fs.readFileSync(wasmPath)).then(({instance}) => {
+const bytes = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(bytes)) {
+  console.log(JSON.stringify({all_passed: false, error_code: 'E_INVALID_WASM', error: 'WebAssembly.validate failed', results: []}));
+  process.exit(0);
+}
+if (tests.length === 0) {
+  console.log(JSON.stringify({all_passed: true, validated: true, results: []}));
+  process.exit(0);
+}
+WebAssembly.instantiate(bytes).then(({instance}) => {
   const results = [];
   let allPassed = true;
   for (const t of tests) {
@@ -251,16 +287,53 @@ WebAssembly.instantiate(fs.readFileSync(wasmPath)).then(({instance}) => {
       allPassed = false;
     }
   }
-  console.log(JSON.stringify({all_passed: allPassed, results}));
+  console.log(JSON.stringify({all_passed: allPassed, validated: true, results}));
+}).catch(e => {
+  console.log(JSON.stringify({all_passed: false, error_code: 'E_INVALID_WASM', error: e.message, results: []}));
 });
 """
-    proc = subprocess.run(
-        ['node', '-e', js, wasm_path, json.dumps(test_names)],
-        capture_output=True, text=True
-    )
+    try:
+        proc = subprocess.run(
+            ['node', '-e', js, wasm_path, json.dumps(test_names)],
+            capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "all_passed": False,
+            "error_code": "E_TEST_TIMEOUT",
+            "error": f"Test execution timed out after {timeout}s",
+            "results": [],
+        }
     if proc.returncode != 0:
-        return {"all_passed": False, "error": proc.stderr.strip()}
+        return {"all_passed": False, "error": proc.stderr.strip(), "results": []}
     return json.loads(proc.stdout.strip())
+
+
+def _test_and_commit_wasm(wasm: bytes, test_names: List[str], wasm_out: str, run_tests: bool = True):
+    """Validate and optionally test WASM in a temp file before atomically replacing wasm_out."""
+    out_abs = os.path.abspath(wasm_out)
+    out_dir = os.path.dirname(out_abs) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.ailang_tmp_', suffix='.wasm', dir=out_dir)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(wasm)
+        if run_tests:
+            test_res = run_wasm_tests(tmp_path, test_names)
+        else:
+            test_res = run_wasm_tests(tmp_path, [])
+            if test_res.get("all_passed", False):
+                test_res["skipped"] = True
+        if test_res.get("all_passed", False):
+            os.replace(tmp_path, out_abs)
+            tmp_path = None
+        return test_res
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def collect_spans_with_imports(path: str, seen: set = None, is_root: bool = True, label: str = None):
@@ -293,6 +366,7 @@ def collect_spans_with_imports(path: str, seen: set = None, is_root: bool = True
 
 def cmd_symbols(path: str):
     t0 = time.perf_counter()
+    _ensure_file_exists(path, t0)
     items = collect_spans_with_imports(path)
     summary = [
         {k: v for k, v in it.items() if k not in ('start', 'end', 'text')}
@@ -303,6 +377,7 @@ def cmd_symbols(path: str):
 
 def cmd_slice(path: str, sym_name: str):
     t0 = time.perf_counter()
+    _ensure_file_exists(path, t0)
     items = collect_spans_with_imports(path)
     fns_by_name = {it["name"]: it for it in items if it["kind"] == "fn"}
     structs_by_name = {it["name"]: it for it in items if it["kind"] == "struct"}
@@ -352,6 +427,7 @@ def cmd_slice(path: str, sym_name: str):
 
 def cmd_slice_many(path: str, sym_names: List[str]):
     t0 = time.perf_counter()
+    _ensure_file_exists(path, t0)
     items = collect_spans_with_imports(path)
     fns_by_name = {it["name"]: it for it in items if it["kind"] == "fn"}
     structs_by_name = {it["name"]: it for it in items if it["kind"] == "struct"}
@@ -410,8 +486,7 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
     if snippet_path == '-':
         snippet = sys.stdin.read().strip()
     else:
-        with open(snippet_path, 'r', encoding='utf-8') as f:
-            snippet = f.read().strip()
+        snippet = _read_text_or_fail(snippet_path, t0, committed=False).strip()
 
     try:
         snip_items = extract_top_level_spans(snippet)
@@ -461,19 +536,19 @@ def cmd_upsert(path: str, sym_name: str, snippet_path: str, wasm_out: str, run_t
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
-    with open(wasm_out, 'wb') as f:
-        f.write(wasm)
     t_t = time.perf_counter()
-    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_res = _test_and_commit_wasm(wasm, test_names, wasm_out, run_tests=run_tests)
     test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
+        err_code = test_res.get("error_code", "E_TEST_FAILED")
+        err_msg = test_res.get("error", "One or more tests failed")
         print(json.dumps({
             "ok": False,
             "committed": False,
             "compile_ms": compile_ms,
             "test_ms": test_ms,
             "elapsed_ms": _ms(t0),
-            "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"},
+            "error": {"code": err_code, "message": err_msg},
             "tests": test_res
         }, ensure_ascii=False))
         sys.exit(1)
@@ -501,21 +576,30 @@ def _ms(t0: float) -> float:
 
 def cmd_check(path: str):
     t0 = time.perf_counter()
-    with open(path, 'r', encoding='utf-8') as f:
-        src = f.read()
+    src = _read_text_or_fail(path, t0)
     try:
         wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
     except comp.CompileError as e:
         e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
-    print(json.dumps({"ok": True, "wasm_bytes": len(wasm), "test_count": len(test_names), "tests": test_names, "elapsed_ms": _ms(t0)}, ensure_ascii=False))
+    fd, tmp_path = tempfile.mkstemp(prefix='.ailang_chk_', suffix='.wasm')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(wasm)
+        val_res = run_wasm_tests(tmp_path, [])
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    if not val_res.get("all_passed", False):
+        print(json.dumps({"ok": False, "elapsed_ms": _ms(t0), "error": {"code": val_res.get("error_code", "E_INVALID_WASM"), "message": val_res.get("error", "WASM validation failed")}}, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "wasm_bytes": len(wasm), "validated": True, "test_count": len(test_names), "tests": test_names, "elapsed_ms": _ms(t0)}, ensure_ascii=False))
 
 
 def cmd_test(path: str, wasm_out: str):
     t0 = time.perf_counter()
-    with open(path, 'r', encoding='utf-8') as f:
-        src = f.read()
+    src = _read_text_or_fail(path, t0)
     try:
         t_c = time.perf_counter()
         wasm, test_names = comp.check_and_compile(src, base_dir=os.path.dirname(os.path.abspath(path)))
@@ -524,21 +608,21 @@ def cmd_test(path: str, wasm_out: str):
         e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
-    with open(wasm_out, 'wb') as f:
-        f.write(wasm)
     t_t = time.perf_counter()
-    test_res = run_wasm_tests(wasm_out, test_names)
+    test_res = _test_and_commit_wasm(wasm, test_names, wasm_out, run_tests=True)
     test_ms = _ms(t_t)
     all_ok = test_res.get("all_passed", False)
-    print(json.dumps({"ok": all_ok, "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}, ensure_ascii=False))
+    payload: Dict[str, Any] = {"ok": all_ok, "wasm_bytes": len(wasm), "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "tests": test_res}
+    if not all_ok:
+        payload["error"] = {"code": test_res.get("error_code", "E_TEST_FAILED"), "message": test_res.get("error", "One or more tests failed")}
+    print(json.dumps(payload, ensure_ascii=False))
     if not all_ok:
         sys.exit(1)
 
 
 def cmd_delete(path: str, sym_name: str, wasm_out: str, sym_kind: str = None):
     t0 = time.perf_counter()
-    with open(path, 'r', encoding='utf-8') as f:
-        src = f.read()
+    src = _read_text_or_fail(path, t0, committed=False)
     items = extract_top_level_spans(src)
     matches = [it for it in items if it["name"] == sym_name and (sym_kind is None or it["kind"] == sym_kind)]
     if not matches:
@@ -561,13 +645,11 @@ def cmd_delete(path: str, sym_name: str, wasm_out: str, sym_kind: str = None):
         e.payload["elapsed_ms"] = _ms(t0)
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
-    with open(wasm_out, 'wb') as f:
-        f.write(wasm)
     t_t = time.perf_counter()
-    test_res = run_wasm_tests(wasm_out, test_names)
+    test_res = _test_and_commit_wasm(wasm, test_names, wasm_out, run_tests=True)
     test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
-        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": test_res.get("error_code", "E_TEST_FAILED"), "message": test_res.get("error", "One or more tests failed")}, "tests": test_res}, ensure_ascii=False))
         sys.exit(1)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(new_src)
@@ -588,8 +670,7 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
         print(json.dumps({"ok": False, "committed": False, "elapsed_ms": _ms(t0), "error": {"code": "E_BAD_MANIFEST", "message": str(e)}}, ensure_ascii=False))
         sys.exit(1)
 
-    with open(path, 'r', encoding='utf-8') as f:
-        orig_src = f.read()
+    orig_src = _read_text_or_fail(path, t0, committed=False)
 
     # Parse base file ONCE (O(N) total instead of O(N^2) re-parsing per manifest op)
     try:
@@ -697,13 +778,11 @@ def cmd_batch_upsert(path: str, manifest_path: str, wasm_out: str, run_tests: bo
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
-    with open(wasm_out, 'wb') as f:
-        f.write(wasm)
     t_t = time.perf_counter()
-    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_res = _test_and_commit_wasm(wasm, test_names, wasm_out, run_tests=run_tests)
     test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
-        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": test_res.get("error_code", "E_TEST_FAILED"), "message": test_res.get("error", "One or more tests failed")}, "tests": test_res}, ensure_ascii=False))
         sys.exit(1)
 
     with open(path, 'w', encoding='utf-8') as f:
@@ -846,8 +925,7 @@ def _resolve_ast_slot(forms: List[Any], ast_path: str):
 
 def cmd_serialize(path: str):
     t0 = time.perf_counter()
-    with open(path, 'r', encoding='utf-8') as f:
-        src = f.read()
+    src = _read_text_or_fail(path, t0)
     try:
         forms = comp.parse_forms(comp.tokenize(src))
         out = comp.serialize_forms(forms)
@@ -860,13 +938,11 @@ def cmd_serialize(path: str):
 
 def cmd_patch(path: str, ast_path: str, snippet_path: str, wasm_out: str, run_tests: bool = True):
     t0 = time.perf_counter()
-    with open(path, 'r', encoding='utf-8') as f:
-        src = f.read()
+    src = _read_text_or_fail(path, t0, committed=False)
     if snippet_path == '-':
         snippet = sys.stdin.read().strip()
     else:
-        with open(snippet_path, 'r', encoding='utf-8') as f:
-            snippet = f.read().strip()
+        snippet = _read_text_or_fail(snippet_path, t0, committed=False).strip()
 
     try:
         snip_forms = comp.parse_forms(comp.tokenize(snippet))
@@ -904,13 +980,11 @@ def cmd_patch(path: str, ast_path: str, snippet_path: str, wasm_out: str, run_te
         print(json.dumps(e.payload, ensure_ascii=False))
         sys.exit(1)
 
-    with open(wasm_out, 'wb') as f:
-        f.write(wasm)
     t_t = time.perf_counter()
-    test_res = run_wasm_tests(wasm_out, test_names) if run_tests else {"skipped": True, "all_passed": True, "results": []}
+    test_res = _test_and_commit_wasm(wasm, test_names, wasm_out, run_tests=run_tests)
     test_ms = _ms(t_t)
     if not test_res.get("all_passed", False):
-        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": "E_TEST_FAILED", "message": "One or more tests failed"}, "tests": test_res}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "committed": False, "compile_ms": compile_ms, "test_ms": test_ms, "elapsed_ms": _ms(t0), "error": {"code": test_res.get("error_code", "E_TEST_FAILED"), "message": test_res.get("error", "One or more tests failed")}, "tests": test_res}, ensure_ascii=False))
         sys.exit(1)
 
     # Canonical serialization from the mutated AST

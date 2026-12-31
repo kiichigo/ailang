@@ -1,0 +1,506 @@
+; Tiny Two-Pass Assembler and Stack-Based Virtual Machine in AI-Lang
+;
+; Exported API:
+;   struct AsmResult { err: i32, value: i32, steps: i32, err_line: i32 }
+;   fn run_asm(src: Bytes) -> AsmResult          (uses DEFAULT_STEP_LIMIT = 1000)
+;   fn assemble_and_run(src: Bytes, step_limit: i32) -> AsmResult
+;
+; Error codes:
+;   ERR_OK              = 0
+;   ERR_UNKNOWN_OPCODE  = 1
+;   ERR_BAD_OPERAND     = 2
+;   ERR_DUPLICATE_LABEL = 3
+;   ERR_UNDEFINED_LABEL = 4
+;   ERR_STACK_UNDERFLOW = 5
+;   ERR_STEP_LIMIT      = 6
+
+⟨const :name DEFAULT_STEP_LIMIT :type i32 :val 1000⟩
+
+⟨const :name ERR_OK :type i32 :val 0⟩
+⟨const :name ERR_UNKNOWN_OPCODE :type i32 :val 1⟩
+⟨const :name ERR_BAD_OPERAND :type i32 :val 2⟩
+⟨const :name ERR_DUPLICATE_LABEL :type i32 :val 3⟩
+⟨const :name ERR_UNDEFINED_LABEL :type i32 :val 4⟩
+⟨const :name ERR_STACK_UNDERFLOW :type i32 :val 5⟩
+⟨const :name ERR_STEP_LIMIT :type i32 :val 6⟩
+
+⟨const :name OP_PUSH :type i32 :val 1⟩
+⟨const :name OP_ADD :type i32 :val 2⟩
+⟨const :name OP_SUB :type i32 :val 3⟩
+⟨const :name OP_MUL :type i32 :val 4⟩
+⟨const :name OP_DUP :type i32 :val 5⟩
+⟨const :name OP_POP :type i32 :val 6⟩
+⟨const :name OP_SWAP :type i32 :val 7⟩
+⟨const :name OP_LT :type i32 :val 8⟩
+⟨const :name OP_EQ :type i32 :val 9⟩
+⟨const :name OP_JMP :type i32 :val 10⟩
+⟨const :name OP_JZ :type i32 :val 11⟩
+⟨const :name OP_HALT :type i32 :val 12⟩
+
+⟨struct :name LabelEntry :fields ⟦(name Bytes) (target i32)⟧⟩
+⟨struct :name Instr :fields ⟦(op i32) (arg i32) (label Bytes) (line i32)⟧⟩
+⟨struct :name AsmResult :fields ⟦(err i32) (value i32) (steps i32) (err_line i32)⟧⟩
+⟨struct :name ParseIntRes :fields ⟦(ok bool) (val i32)⟧⟩
+
+; --- Character & byte helpers ---
+
+⟨fn :name is_space_or_tab :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨≡ ch ' '⟩ ⟨≡ ch '\t'⟩⟩
+⦄⟩
+
+⟨fn :name is_digit_ch :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨in_range :val ch :lo '0' :hi '9'⟩
+⦄⟩
+
+⟨fn :name is_ident_start_ch :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨in_range :val ch :lo 'a' :hi 'z'⟩ ⟨in_range :val ch :lo 'A' :hi 'Z'⟩ ⟨≡ ch '_'⟩⟩
+⦄⟩
+
+⟨fn :name is_ident_cont_ch :params ⟦(ch i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨∨ ⟨call :fn is_ident_start_ch :args ⟦:ch ch⟧⟩ ⟨call :fn is_digit_ch :args ⟦:ch ch⟧⟩⟩
+⦄⟩
+
+⟨fn :name is_valid_ident :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨when :cond ⟨≥ start end⟩ :then ⟨return :val false⟩⟩
+  ⟨when :cond ⟨¬ ⟨call :fn is_ident_start_ch :args ⟦:ch ⟨bytes_get :buf src :idx start⟩⟧⟩⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val ⟨+ start 1⟩⟩
+  ⟨while :cond ⟨< i end⟩ :body ⦃
+    ⟨when :cond ⟨¬ ⟨call :fn is_ident_cont_ch :args ⟦:ch ⟨bytes_get :buf src :idx i⟩⟧⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name bytes_eq_exact :params ⟦(a Bytes) (b Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name la :type i32 :val ⟨bytes_len :buf a⟩⟩
+  ⟨let :name lb :type i32 :val ⟨bytes_len :buf b⟩⟩
+  ⟨when :cond ⟨≠ la lb⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i la⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨bytes_get :buf a :idx i⟩ ⟨bytes_get :buf b :idx i⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name bytes_eq_slice :params ⟦(src Bytes) (start i32) (end i32) (target Bytes)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name seg_len :type i32 :val ⟨- end start⟩⟩
+  ⟨let :name tlen :type i32 :val ⟨bytes_len :buf target⟩⟩
+  ⟨when :cond ⟨≠ seg_len tlen⟩ :then ⟨return :val false⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i tlen⟩ :body ⦃
+    ⟨when :cond ⟨≠ ⟨bytes_get :buf src :idx ⟨+ start i⟩⟩ ⟨bytes_get :buf target :idx i⟩⟩ :then ⟨return :val false⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  true
+⦄⟩
+
+⟨fn :name parse_i32_strict :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret ParseIntRes :effects alloc :body ⦃
+  ⟨when :cond ⟨≥ start end⟩ :then ⟨return :val ⟨new :type ParseIntRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+  ⟨let :name i :type i32 :val start⟩
+  ⟨let :name neg :type bool :val false⟩
+  ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx i⟩ '-'⟩ :then ⦃
+    ⟨≔ :var neg :val true⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨when :cond ⟨≥ i end⟩ :then ⟨return :val ⟨new :type ParseIntRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+  ⟨let :name acc :type i32 :val 0⟩
+  ⟨while :cond ⟨< i end⟩ :body ⦃
+    ⟨let :name ch :type i32 :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨when :cond ⟨¬ ⟨call :fn is_digit_ch :args ⟦:ch ch⟧⟩⟩ :then ⟨return :val ⟨new :type ParseIntRes :fields ⟦:ok false :val 0⟧⟩⟩⟩
+    ⟨≔ :var acc :val ⟨+ ⟨* acc 10⟩ ⟨- ch '0'⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  ⟨let :name signed :type i32 :val ⟨if :cond neg :then ⟨- 0 acc⟩ :else acc⟩⟩
+  ⟨new :type ParseIntRes :fields ⟦:ok true :val signed⟧⟩
+⦄⟩
+
+; --- Symbol table helpers ---
+
+⟨fn :name find_label :params ⟦(labels List<LabelEntry>) (name Bytes)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list labels⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name entry :type LabelEntry :val ⟨list_get :list labels :idx i⟩⟩
+    ⟨when :cond ⟨call :fn bytes_eq_exact :args ⟦:a ⟨get :val entry :field name⟩ :b name⟧⟩ :then ⟨return :val ⟨get :val entry :field target⟩⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  -1
+⦄⟩
+
+⟨fn :name has_label_slice :params ⟦(labels List<LabelEntry>) (src Bytes) (start i32) (end i32)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name n :type i32 :val ⟨list_len :list labels⟩⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨let :name entry :type LabelEntry :val ⟨list_get :list labels :idx i⟩⟩
+    ⟨when :cond ⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target ⟨get :val entry :field name⟩⟧⟩ :then ⟨return :val true⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  false
+⦄⟩
+
+⟨fn :name decode_opcode :params ⟦(src Bytes) (start i32) (end i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨cond :cases ⟦
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"PUSH"⟧⟩ OP_PUSH)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"ADD"⟧⟩ OP_ADD)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"SUB"⟧⟩ OP_SUB)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"MUL"⟧⟩ OP_MUL)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"DUP"⟧⟩ OP_DUP)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"POP"⟧⟩ OP_POP)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"SWAP"⟧⟩ OP_SWAP)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"LT"⟧⟩ OP_LT)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"EQ"⟧⟩ OP_EQ)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"JMP"⟧⟩ OP_JMP)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"JZ"⟧⟩ OP_JZ)
+    (⟨call :fn bytes_eq_slice :args ⟦:src src :start start :end end :target b"HALT"⟧⟩ OP_HALT)
+  ⟧ :else 0⟩
+⦄⟩
+
+⟨fn :name mk_err :params ⟦(code i32) (line i32)⟧ :ret AsmResult :effects alloc :body ⦃
+  ⟨new :type AsmResult :fields ⟦:err code :value 0 :steps 0 :err_line line⟧⟩
+⦄⟩
+
+; --- Two-pass assembler + VM ---
+
+⟨fn :name assemble_and_run :params ⟦(src Bytes) (step_limit i32)⟧ :ret AsmResult :effects mem :body ⦃
+  ⟨let :name slen :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨let :name labels :type List<LabelEntry> :val ⟨list_new :elem LabelEntry :cap 16⟩⟩
+  ⟨let :name instrs :type List<Instr> :val ⟨list_new :elem Instr :cap 32⟩⟩
+  ⟨let :name pos :type i32 :val 0⟩
+  ⟨let :name line_no :type i32 :val 1⟩
+
+  ; Pass 1: parse lines, collect labels and instructions
+  ⟨while :cond ⟨< pos slen⟩ :body ⦃
+    ⟨let :name line_start :type i32 :val pos⟩
+    ⟨let :name line_end :type i32 :val pos⟩
+    ⟨while :cond ⟨∧ ⟨< line_end slen⟩ ⟨≠ ⟨bytes_get :buf src :idx line_end⟩ '\n'⟩⟩ :body ⦃
+      ⟨≔ :var line_end :val ⟨+ line_end 1⟩⟩
+    ⦄⟩
+    ⟨let :name next_pos :type i32 :val ⟨if :cond ⟨< line_end slen⟩ :then ⟨+ line_end 1⟩ :else line_end⟩⟩
+
+    ; Strip optional trailing '\r'
+    ⟨let :name content_end :type i32 :val line_end⟩
+    ⟨when :cond ⟨∧ ⟨> content_end line_start⟩ ⟨≡ ⟨bytes_get :buf src :idx ⟨- content_end 1⟩⟩ '\r'⟩⟩ :then ⦃
+      ⟨≔ :var content_end :val ⟨- content_end 1⟩⟩
+    ⦄⟩
+
+    ; Strip ';' line comment
+    ⟨let :name scan :type i32 :val line_start⟩
+    ⟨while :cond ⟨< scan content_end⟩ :body ⦃
+      ⟨when :cond ⟨≡ ⟨bytes_get :buf src :idx scan⟩ ';'⟩ :then ⦃
+        ⟨≔ :var content_end :val scan⟩
+        ⟨break⟩
+      ⦄⟩
+      ⟨≔ :var scan :val ⟨+ scan 1⟩⟩
+    ⦄⟩
+
+    ; Trim leading and trailing spaces/tabs
+    ⟨let :name s :type i32 :val line_start⟩
+    ⟨while :cond ⟨∧ ⟨< s content_end⟩ ⟨call :fn is_space_or_tab :args ⟦:ch ⟨bytes_get :buf src :idx s⟩⟧⟩⟩ :body ⦃
+      ⟨≔ :var s :val ⟨+ s 1⟩⟩
+    ⦄⟩
+    ⟨let :name e :type i32 :val content_end⟩
+    ⟨while :cond ⟨∧ ⟨> e s⟩ ⟨call :fn is_space_or_tab :args ⟦:ch ⟨bytes_get :buf src :idx ⟨- e 1⟩⟩⟧⟩⟩ :body ⦃
+      ⟨≔ :var e :val ⟨- e 1⟩⟩
+    ⦄⟩
+
+    ⟨when :cond ⟨< s e⟩ :then ⦃
+      ; Check for standalone label definition: <ident>:
+      ⟨if :cond ⟨≡ ⟨bytes_get :buf src :idx ⟨- e 1⟩⟩ ':'⟩ :then ⦃
+        ⟨let :name lbl_end :type i32 :val ⟨- e 1⟩⟩
+        ⟨when :cond ⟨¬ ⟨call :fn is_valid_ident :args ⟦:src src :start s :end lbl_end⟧⟩⟩ :then ⦃
+          ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_BAD_OPERAND :line line_no⟧⟩⟩
+        ⦄⟩
+        ⟨when :cond ⟨call :fn has_label_slice :args ⟦:labels labels :src src :start s :end lbl_end⟧⟩ :then ⦃
+          ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_DUPLICATE_LABEL :line line_no⟧⟩⟩
+        ⦄⟩
+        ⟨let :name lname :type Bytes :val ⟨bytes_slice :buf src :start s :end lbl_end⟩⟩
+        ⟨list_push :list labels :val ⟨new :type LabelEntry :fields ⟦:name lname :target ⟨list_len :list instrs⟩⟧⟩⟩
+      ⦄ :else ⦃
+        ; Parse instruction: <OPCODE> [operand]
+        ⟨let :name op_end :type i32 :val s⟩
+        ⟨while :cond ⟨∧ ⟨< op_end e⟩ ⟨¬ ⟨call :fn is_space_or_tab :args ⟦:ch ⟨bytes_get :buf src :idx op_end⟩⟧⟩⟩⟩ :body ⦃
+          ⟨≔ :var op_end :val ⟨+ op_end 1⟩⟩
+        ⦄⟩
+        ⟨let :name op :type i32 :val ⟨call :fn decode_opcode :args ⟦:src src :start s :end op_end⟧⟩⟩
+        ⟨when :cond ⟨≡ op 0⟩ :then ⦃
+          ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_UNKNOWN_OPCODE :line line_no⟧⟩⟩
+        ⦄⟩
+        ⟨let :name arg_s :type i32 :val op_end⟩
+        ⟨while :cond ⟨∧ ⟨< arg_s e⟩ ⟨call :fn is_space_or_tab :args ⟦:ch ⟨bytes_get :buf src :idx arg_s⟩⟧⟩⟩ :body ⦃
+          ⟨≔ :var arg_s :val ⟨+ arg_s 1⟩⟩
+        ⦄⟩
+
+        ⟨cond :cases ⟦
+          (⟨≡ op OP_PUSH⟩ ⦃
+            ⟨let :name pr :type ParseIntRes :val ⟨call :fn parse_i32_strict :args ⟦:src src :start arg_s :end e⟧⟩⟩
+            ⟨when :cond ⟨¬ ⟨get :val pr :field ok⟩⟩ :then ⦃
+              ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_BAD_OPERAND :line line_no⟧⟩⟩
+            ⦄⟩
+            ⟨list_push :list instrs :val ⟨new :type Instr :fields ⟦:op OP_PUSH :arg ⟨get :val pr :field val⟩ :label b"" :line line_no⟧⟩⟩
+          ⦄)
+          (⟨∨ ⟨≡ op OP_JMP⟩ ⟨≡ op OP_JZ⟩⟩ ⦃
+            ⟨when :cond ⟨¬ ⟨call :fn is_valid_ident :args ⟦:src src :start arg_s :end e⟧⟩⟩ :then ⦃
+              ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_BAD_OPERAND :line line_no⟧⟩⟩
+            ⦄⟩
+            ⟨let :name target_lbl :type Bytes :val ⟨bytes_slice :buf src :start arg_s :end e⟩⟩
+            ⟨list_push :list instrs :val ⟨new :type Instr :fields ⟦:op op :arg 0 :label target_lbl :line line_no⟧⟩⟩
+          ⦄)
+        ⟧ :else ⦃
+          ⟨when :cond ⟨< arg_s e⟩ :then ⦃
+            ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_BAD_OPERAND :line line_no⟧⟩⟩
+          ⦄⟩
+          ⟨list_push :list instrs :val ⟨new :type Instr :fields ⟦:op op :arg 0 :label b"" :line line_no⟧⟩⟩
+        ⦄⟩
+      ⦄⟩
+    ⦄⟩
+
+    ⟨≔ :var pos :val next_pos⟩
+    ⟨≔ :var line_no :val ⟨+ line_no 1⟩⟩
+  ⦄⟩
+
+  ; Pass 2: resolve jump labels
+  ⟨let :name num_instrs :type i32 :val ⟨list_len :list instrs⟩⟩
+  ⟨let :name idx :type i32 :val 0⟩
+  ⟨while :cond ⟨< idx num_instrs⟩ :body ⦃
+    ⟨let :name ins :type Instr :val ⟨list_get :list instrs :idx idx⟩⟩
+    ⟨let :name op :type i32 :val ⟨get :val ins :field op⟩⟩
+    ⟨when :cond ⟨∨ ⟨≡ op OP_JMP⟩ ⟨≡ op OP_JZ⟩⟩ :then ⦃
+      ⟨let :name target :type i32 :val ⟨call :fn find_label :args ⟦:labels labels :name ⟨get :val ins :field label⟩⟧⟩⟩
+      ⟨when :cond ⟨< target 0⟩ :then ⦃
+        ⟨return :val ⟨call :fn mk_err :args ⟦:code ERR_UNDEFINED_LABEL :line ⟨get :val ins :field line⟩⟧⟩⟩
+      ⦄⟩
+      ⟨set :val ins :field arg :to target⟩
+    ⦄⟩
+    ⟨≔ :var idx :val ⟨+ idx 1⟩⟩
+  ⦄⟩
+
+  ; Execute VM
+  ⟨let :name stack :type List<i32> :val ⟨list_new :elem i32 :cap 32⟩⟩
+  ⟨let :name pc :type i32 :val 0⟩
+  ⟨let :name steps :type i32 :val 0⟩
+  ⟨while :cond ⟨< pc num_instrs⟩ :body ⦃
+    ⟨let :name ins :type Instr :val ⟨list_get :list instrs :idx pc⟩⟩
+    ⟨when :cond ⟨≥ steps step_limit⟩ :then ⦃
+      ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STEP_LIMIT :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩
+    ⦄⟩
+    ⟨≔ :var steps :val ⟨+ steps 1⟩⟩
+    ⟨let :name op :type i32 :val ⟨get :val ins :field op⟩⟩
+    ⟨let :name sp :type i32 :val ⟨list_len :list stack⟩⟩
+
+    ⟨match :val op :cases ⟦
+      (OP_PUSH ⦃
+        ⟨list_push :list stack :val ⟨get :val ins :field arg⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_ADD ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨+ a b⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_SUB ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨- a b⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_MUL ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨* a b⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_DUP ⦃
+        ⟨when :cond ⟨< sp 1⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name top :type i32 :val ⟨list_get :list stack :idx ⟨- sp 1⟩⟩⟩
+        ⟨list_push :list stack :val top⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_POP ⦃
+        ⟨when :cond ⟨< sp 1⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name _dropped :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_SWAP ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name top :type i32 :val ⟨list_get :list stack :idx ⟨- sp 1⟩⟩⟩
+        ⟨let :name sec :type i32 :val ⟨list_get :list stack :idx ⟨- sp 2⟩⟩⟩
+        ⟨list_set :list stack :idx ⟨- sp 2⟩ :val top⟩
+        ⟨list_set :list stack :idx ⟨- sp 1⟩ :val sec⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_LT ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨if :cond ⟨< a b⟩ :then 1 :else 0⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_EQ ⦃
+        ⟨when :cond ⟨< sp 2⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name b :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨let :name a :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨list_push :list stack :val ⟨if :cond ⟨≡ a b⟩ :then 1 :else 0⟩⟩
+        ⟨≔ :var pc :val ⟨+ pc 1⟩⟩
+      ⦄)
+      (OP_JMP ⦃
+        ⟨≔ :var pc :val ⟨get :val ins :field arg⟩⟩
+      ⦄)
+      (OP_JZ ⦃
+        ⟨when :cond ⟨< sp 1⟩ :then ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_STACK_UNDERFLOW :value 0 :steps steps :err_line ⟨get :val ins :field line⟩⟧⟩⟩⟩
+        ⟨let :name cond_val :type i32 :val ⟨list_pop :list stack⟩⟩
+        ⟨≔ :var pc :val ⟨if :cond ⟨≡ cond_val 0⟩ :then ⟨get :val ins :field arg⟩ :else ⟨+ pc 1⟩⟩⟩
+      ⦄)
+      (OP_HALT ⦃
+        ⟨let :name res :type i32 :val ⟨if :cond ⟨> sp 0⟩ :then ⟨list_get :list stack :idx ⟨- sp 1⟩⟩ :else 0⟩⟩
+        ⟨return :val ⟨new :type AsmResult :fields ⟦:err ERR_OK :value res :steps steps :err_line 0⟧⟩⟩
+      ⦄)
+    ⟧ :else unit⟩
+  ⦄⟩
+
+  ⟨let :name final_sp :type i32 :val ⟨list_len :list stack⟩⟩
+  ⟨let :name final_val :type i32 :val ⟨if :cond ⟨> final_sp 0⟩ :then ⟨list_get :list stack :idx ⟨- final_sp 1⟩⟩ :else 0⟩⟩
+  ⟨new :type AsmResult :fields ⟦:err ERR_OK :value final_val :steps steps :err_line 0⟧⟩
+⦄⟩
+
+⟨fn :name run_asm :params ⟦(src Bytes)⟧ :ret AsmResult :effects mem :body ⦃
+  ⟨call :fn assemble_and_run :args ⟦:src src :step_limit DEFAULT_STEP_LIMIT⟧⟩
+⦄⟩
+
+; --- Tests ---
+
+⟨test :name basic_arithmetic :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 10\nPUSH 3\nSUB\nPUSH 2\nMUL\nHALT\n"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 14⟩⟩
+⦄ :expect true⟩
+
+⟨test :name negative_integers :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH -5\nPUSH 2\nMUL\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ -10⟩⟩
+⦄ :expect true⟩
+
+⟨test :name stack_dup_swap_pop :body ⦃
+  ; PUSH 3 -> [3], DUP -> [3,3], PUSH 10 -> [3,3,10], SWAP -> [3,10,3], POP -> [3,10], SUB -> [-7]
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 3\nDUP\nPUSH 10\nSWAP\nPOP\nSUB\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ -7⟩⟩
+⦄ :expect true⟩
+
+⟨test :name comparisons_lt_eq :body ⦃
+  ; (3 < 5) == 1, (5 < 3) == 0, (4 == 4) == 1 -> pack as 1*100 + 0*10 + 1 = 101
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 3\nPUSH 5\nLT\nPUSH 100\nMUL\nPUSH 5\nPUSH 3\nLT\nPUSH 10\nMUL\nADD\nPUSH 4\nPUSH 4\nEQ\nADD\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 101⟩⟩
+⦄ :expect true⟩
+
+⟨test :name forward_jump :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 7\nJMP done\nPUSH 999\nADD\ndone:\nPUSH 5\nADD\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 12⟩⟩
+⦄ :expect true⟩
+
+⟨test :name loop_sum_1_to_10 :body ⦃
+  ; Stack layout: [acc, n]
+  ; sum = 1 + 2 + ... + 10 = 55
+  ; Use pure stack ops without OVER: [n, acc] -> keep n on top via DUP/SWAP?
+  ; Better: [n, acc] cannot duplicate n past acc cleanly, wait:
+  ; [n] -> track with counter? Actually we only have DUP, POP, SWAP, ADD, SUB, MUL, LT, EQ.
+  ; Factorial of 5 is straightforward with unrolled? No, let's check: a countdown loop adding a constant works:
+  ; Actually with just DUP/SWAP/POP, computing sum 1..10 in a loop:
+  ; Can we do it? Wait: state of 2 vars (i, acc) without ROT/OVER/mem:
+  ; Wait: after pushing n=10: we can push 1..10 on stack first, then sum them in a loop!
+  ; Pass A: [n] -> if n==0 goto sum; DUP; PUSH 1; SUB; JMP pass_a
+  ; Pass B: [0, 1, 2, ..., 10] -> ADD loop? Wait: we need to stop summing at bottom!
+  ; Or even simpler: use a sentinel 0 at bottom!
+  ; Stack: [0, 10] -> loop1: DUP; JZ sum_start; DUP; PUSH 1; SUB; JMP loop1
+  ; After loop1: [0, 10, 9, 8, ..., 1, 0] -> POP (drops trailing 0) -> [0, 10, 9, ..., 1]
+  ; sum_loop: SWAP; DUP; JZ done; ADD; JMP sum_loop
+  ; done: POP -> wait, if top is 0 and second is sum, POP returns sum!
+  ; Trace small n=3:
+  ; PUSH 0; PUSH 3 -> [0, 3]
+  ; loop1: DUP->[0,3,3], JZ->no([0,3]), DUP->[0,3,3], PUSH 1, SUB->[0,3,2]
+  ;        DUP->[0,3,2,2], JZ->no, DUP->[0,3,2,2], PUSH 1, SUB->[0,3,2,1]
+  ;        DUP->[0,3,2,1,1], JZ->no, DUP->[0,3,2,1,1], PUSH 1, SUB->[0,3,2,1,0]
+  ;        DUP->[0,3,2,1,0,0], JZ->yes([0,3,2,1,0]) -> sum_start
+  ; sum_start: POP -> [0, 3, 2, 1]
+  ; sum_loop: SWAP->[0,3,1,2], DUP->[0,3,1,2,2]... no, that swaps 1 and 2 instead of summing with acc!
+  ; Easier: accumulate by popping from top!
+  ; PUSH 0; PUSH 3 -> [0,3] -> ... -> [0, 3, 2, 1]
+  ; Multiply/add with sentinel -1? Wait: if we have [0, 3, 2, 1]:
+  ;   SWAP -> [0, 3, 1, 2]; ADD -> [0, 3, 3]; no wait we need to know when we hit sentinel 0!
+  ;   Better: check top == 0 BEFORE adding!
+  ;   Suppose stack is [0, 3, 2, 1] -> ADD mixes 1 and 2 = 3, still no sentinel check.
+  ;   Check top after SWAP: [0, 3, 2, 1] -> SWAP [0, 3, 1, 2] -> if 2 == 0 we're done! Wait: 2 != 0, ADD gives [0, 3, 3].
+  ;   Next: SWAP [0, 3, 3] -> [0, 3, 3]. Still fine!
+  ;   Next: ADD -> [0, 6].
+  ;   Next: SWAP -> [6, 0]. DUP -> [6, 0, 0]. JZ done -> [6, 0]. POP -> [6]!
+  ; OH! THAT'S SO CLEVER!
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 0\nPUSH 10\npush_loop:\nDUP\nJZ sum_start\nDUP\nPUSH 1\nSUB\nJMP push_loop\nsum_start:\nPOP\nsum_loop:\nSWAP\nDUP\nJZ done\nADD\nJMP sum_loop\ndone:\nPOP\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 55⟩⟩
+⦄ :expect true⟩
+
+⟨test :name loop_factorial_5 :body ⦃
+  ; Sentinel 1 at bottom, push 5,4,3,2,1, then multiply while top != 1
+  ; Wait: after push_loop we have [1, 5, 4, 3, 2, 1, 0], POP -> [1, 5, 4, 3, 2, 1]
+  ; Wait: mul_loop checks (second == 1) after SWAP, so drop the extra 1 from countdown too:
+  ; [1, 5, 4, 3, 2, 1] -> POP -> [1, 5, 4, 3, 2]
+  ; Trace:
+  ;   SWAP->[1,5,4,2,3], DUP, PUSH 1, EQ, JZ do_mul -> not 1, MUL -> [1,5,4,6]
+  ;   SWAP->[1,5,6,4], not 1, MUL -> [1,5,24]
+  ;   SWAP->[1,24,5], not 1, MUL -> [1,120]
+  ;   SWAP->[120,1], DUP, PUSH 1, EQ -> 1, not 0 -> wait, use (top-1) with JZ!
+  ;   DUP, PUSH 1, SUB, JZ done -> Wait: JZ pops, so when top==1 it jumps with [120, 1], POP -> [120]!
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 1\nPUSH 5\npush_loop:\nDUP\nJZ mul_start\nDUP\nPUSH 1\nSUB\nJMP push_loop\nmul_start:\nPOP\nPOP\nmul_loop:\nSWAP\nDUP\nPUSH 1\nSUB\nJZ done\nMUL\nJMP mul_loop\ndone:\nPOP\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 120⟩⟩
+⦄ :expect true⟩
+
+⟨test :name comments_blanks_crlf :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"; header comment\r\n\r\n  PUSH 20 ; inline\t\r\n\tPUSH 22\r\n  ; middle\r\n  ADD\r\n  HALT\r\n"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 42⟩⟩
+⦄ :expect true⟩
+
+⟨test :name halt_empty_stack_returns_zero :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"HALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_OK⟩ ⟨≡ ⟨get :val r :field value⟩ 0⟩⟩
+⦄ :expect true⟩
+
+⟨test :name err_unknown_opcode :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 1\nFOO 2\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_UNKNOWN_OPCODE⟩ ⟨≡ ⟨get :val r :field err_line⟩ 2⟩⟩
+⦄ :expect true⟩
+
+⟨test :name err_lowercase_opcode_rejected :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"push 1\nHALT"⟧⟩⟩
+  ⟨≡ ⟨get :val r :field err⟩ ERR_UNKNOWN_OPCODE⟩
+⦄ :expect true⟩
+
+⟨test :name err_invalid_integer :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 12abc\nHALT"⟧⟩⟩
+  ⟨≡ ⟨get :val r :field err⟩ ERR_BAD_OPERAND⟩
+⦄ :expect true⟩
+
+⟨test :name err_missing_operand :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH\nHALT"⟧⟩⟩
+  ⟨≡ ⟨get :val r :field err⟩ ERR_BAD_OPERAND⟩
+⦄ :expect true⟩
+
+⟨test :name err_duplicate_label :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"L1:\nPUSH 1\nL1:\nHALT"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_DUPLICATE_LABEL⟩ ⟨≡ ⟨get :val r :field err_line⟩ 3⟩⟩
+⦄ :expect true⟩
+
+⟨test :name err_undefined_label :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"JMP nowhere\nHALT"⟧⟩⟩
+  ⟨≡ ⟨get :val r :field err⟩ ERR_UNDEFINED_LABEL⟩
+⦄ :expect true⟩
+
+⟨test :name err_stack_underflow :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"PUSH 1\nADD\nHALT"⟧⟩⟩
+  ⟨≡ ⟨get :val r :field err⟩ ERR_STACK_UNDERFLOW⟩
+⦄ :expect true⟩
+
+⟨test :name err_step_limit_infinite_loop :body ⦃
+  ⟨let :name r :type AsmResult :val ⟨call :fn run_asm :args ⟦:src b"spin:\nJMP spin"⟧⟩⟩
+  ⟨∧ ⟨≡ ⟨get :val r :field err⟩ ERR_STEP_LIMIT⟩ ⟨≡ ⟨get :val r :field steps⟩ DEFAULT_STEP_LIMIT⟩⟩
+⦄ :expect true⟩
