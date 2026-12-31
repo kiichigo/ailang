@@ -133,3 +133,8 @@ All pointers are 32-bit byte offsets into exported linear `memory` (little-endia
 - `python3 ailang/ai_lsp.py batch-upsert [--no-test] <file.ai> <manifest.json|-> <out.wasm>` (atomic multi-symbol transaction: JSON array of `{"symbol", "code"|"file"|"delete": true}`; updates existing symbols in place and appends new symbols at EOF; commits only after whole-file type-check and tests pass)
 - `python3 ailang/ai_lsp.py delete <file.ai> <symbol> <out.wasm>`
 - `python3 ailang/ai_lsp.py test <file.ai> <out.wasm>` (recompiles `<file.ai>` into `<out.wasm>` and runs tests; reports `actual` and `expected` on failure; delimiter mismatch errors include `expected`, `actual`, `open_line`, and `open_col`)
+
+## Notes & Idioms (Phase 31)
+- **Division trap semantics**: `⟨/ a b⟩` compiles directly to WASM `i32.div_s`, which **traps** on `b ≡ 0` and `INT32_MIN / -1` (`-2147483648 / -1`). Guard divisors explicitly when evaluating untrusted inputs or folding constants.
+- **Recursive tree / graph idiom**: AI-Lang intentionally has no `null` pointer. Represent recursive structures (ASTs, trees, linked lists) as an arena `List<Node>` where child references are `i32` indices and `-1` denotes an absent child.
+- **Early `⟨return :val ...⟩` inside `⟨test⟩`**: Test bodies and `:expect` expressions compile in their own scalar wrapper functions (`i32` or `bool`), so early `⟨return :val expr⟩` returns the test value directly without leaking internal compiler types or exiting the equality check early.

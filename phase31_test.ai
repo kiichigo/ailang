@@ -1,0 +1,28 @@
+; Phase 31 regression tests: early ⟨return :val ...⟩ inside ⟨test⟩ bodies (spec: Phase 31)
+
+⟨test :name early_return_bool_true
+  :body ⦃
+    ⟨when :cond ⟨≡ 1 1⟩ :then ⦃ ⟨return :val true⟩ ⦄⟩
+    false
+  ⦄
+  :expect true⟩
+
+⟨test :name early_return_bool_false_matches_expect
+  :body ⦃
+    ⟨when :cond ⟨≡ 2 2⟩ :then ⦃ ⟨return :val false⟩ ⦄⟩
+    true
+  ⦄
+  :expect false⟩
+
+⟨test :name early_return_i32_val
+  :body ⦃
+    ⟨when :cond ⟨> 10 5⟩ :then ⦃ ⟨return :val 42⟩ ⦄⟩
+    0
+  ⦄
+  :expect 42⟩
+
+⟨test :name early_return_only_path
+  :body ⦃
+    ⟨return :val ⟨+ 20 22⟩⟩
+  ⦄
+  :expect 42⟩

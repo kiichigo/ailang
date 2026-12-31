@@ -546,19 +546,21 @@ def check_and_compile(src: str, base_dir: str = '.') -> Tuple[bytes, List[str]]:
             test_nodes.append((tname.value, args[':body'], args[':expect']))
 
     test_exports: List[str] = []
+    test_wrapper_specs = []
     for tname, tbody, texpect in test_nodes:
-        export_fn = f"__test__{tname}"
-        eq_expr = Form('ANGLE', [Atom('IDENT', '≡', tbody.line, tbody.col), tbody, texpect], tbody.line, tbody.col)
-        sig = FuncSig(export_fn, [], 'bool', 'mem', fn_idx, export_fn)
-        func_asts.append((sig, eq_expr))
-        fn_idx += 1
-        # Diagnostic exports for test failure reporting (actual / expected)
         val_fn = f"__test_val__{tname}"
-        func_asts.append((FuncSig(val_fn, [], '__scalar__', 'mem', fn_idx, val_fn), tbody))
+        val_sig = FuncSig(val_fn, [], '__scalar__', 'mem', fn_idx, val_fn)
+        func_asts.append((val_sig, tbody))
         fn_idx += 1
         exp_fn = f"__test_exp__{tname}"
-        func_asts.append((FuncSig(exp_fn, [], '__scalar__', 'mem', fn_idx, exp_fn), texpect))
+        exp_sig = FuncSig(exp_fn, [], '__scalar__', 'mem', fn_idx, exp_fn)
+        func_asts.append((exp_sig, texpect))
         fn_idx += 1
+        export_fn = f"__test__{tname}"
+        test_sig = FuncSig(export_fn, [], 'bool', 'mem', fn_idx, export_fn)
+        func_asts.append((test_sig, None))
+        fn_idx += 1
+        test_wrapper_specs.append((tname, tbody, texpect, val_sig, exp_sig, test_sig))
         test_exports.append(tname)
 
     static_data = bytearray()
@@ -576,7 +578,18 @@ def check_and_compile(src: str, base_dir: str = '.') -> Tuple[bytes, List[str]]:
         static_cache[b] = ptr
         return ptr
 
-    bodies = [compile_func(sig, body, funcs, structs, valid_types, intern_bytes, consts) for sig, body in func_asts]
+    bodies = []
+    wrapper_by_idx = {tsig.index: (tname, tb, te, vsig, esig) for tname, tb, te, vsig, esig, tsig in test_wrapper_specs}
+    for sig, body in func_asts:
+        if body is None and sig.index in wrapper_by_idx:
+            tname, tb, te, vsig, esig = wrapper_by_idx[sig.index]
+            if vsig.ret_type != esig.ret_type:
+                raise CompileError("E_TYPE_MISMATCH", f"Test '{tname}' body vs :expect type mismatch", tb.line, tb.col, expected=esig.ret_type, actual=vsig.ret_type)
+            code = b'\x10' + encode_uleb128(vsig.index) + b'\x10' + encode_uleb128(esig.index) + b'\x46'
+            body_bytes = encode_uleb128(0) + code + b'\x0b'
+            bodies.append(encode_uleb128(len(body_bytes)) + body_bytes)
+        else:
+            bodies.append(compile_func(sig, body, funcs, structs, valid_types, intern_bytes, consts))
     heap_start = static_base + len(static_data)
     return build_wasm(func_asts, bodies, bytes(static_data), static_base, heap_start), test_exports
 
@@ -589,6 +602,7 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
     for idx, (pname, ptype) in enumerate(sig.params):
         env[pname] = (idx, ptype)
     extra_locals: List[str] = []
+    inferred_scalar_ret: List[Optional[str]] = [None]
 
     def alloc_local(ty: str) -> int:
         idx = len(sig.params) + len(extra_locals)
@@ -975,7 +989,14 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                 return '⊥', vc + b'\x0f'
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':val'])
             vt, vc = emit(args[':val'], cur_env)
-            if vt != sig.ret_type:
+            if sig.ret_type == '__scalar__':
+                if vt not in ('i32', 'bool'):
+                    raise CompileError("E_TYPE_MISMATCH", f"return value in test '{sig.name}' must be i32 or bool", args[':val'].line, args[':val'].col, expected='i32|bool', actual=vt)
+                if inferred_scalar_ret[0] is None:
+                    inferred_scalar_ret[0] = vt
+                elif vt != inferred_scalar_ret[0]:
+                    raise CompileError("E_TYPE_MISMATCH", f"return value type mismatch in '{sig.name}'", args[':val'].line, args[':val'].col, expected=inferred_scalar_ret[0], actual=vt)
+            elif vt != sig.ret_type:
                 raise CompileError("E_TYPE_MISMATCH", f"return value type mismatch in '{sig.name}'", args[':val'].line, args[':val'].col, expected=sig.ret_type, actual=vt)
             return '⊥', vc + b'\x0f'
 
@@ -1357,8 +1378,17 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
 
     actual_ret, code = emit(body, env)
     if sig.ret_type == '__scalar__':
-        if actual_ret not in ('i32', 'bool'):
+        if actual_ret == '⊥':
+            if inferred_scalar_ret[0] is None:
+                raise CompileError("E_TYPE_MISMATCH", f"Test '{sig.name}' does not return a value", body.line, body.col, expected='i32|bool', actual='⊥')
+            sig.ret_type = inferred_scalar_ret[0]
+            code = code + b'\x00'
+        elif actual_ret not in ('i32', 'bool'):
             raise CompileError("E_TYPE_MISMATCH", f"Test '{sig.name}' must return i32 or bool", body.line, body.col, expected='i32|bool', actual=actual_ret)
+        elif inferred_scalar_ret[0] is not None and actual_ret != inferred_scalar_ret[0]:
+            raise CompileError("E_TYPE_MISMATCH", f"Body of '{sig.name}'", body.line, body.col, expected=inferred_scalar_ret[0], actual=actual_ret)
+        else:
+            sig.ret_type = actual_ret
     elif actual_ret == '⊥':
         if sig.ret_type != 'Unit':
             code = code + b'\x00'  # unreachable satisfies WASM stack check for diverging body
