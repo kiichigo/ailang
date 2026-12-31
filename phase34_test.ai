@@ -1,0 +1,57 @@
+; Phase 34: mul_div (i64 widening intermediate) & with_arena (scoped bump-pointer reset)
+⟨struct :name Vec3 :fields ⟦(x i32) (y i32) (z i32)⟧⟩
+
+⟨fn :name dot_scaled :params ⟦(a Vec3) (b Vec3) (scale i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨+ ⟨mul_div :a ⟨get :val a :field x⟩ :b ⟨get :val b :field x⟩ :d scale⟩
+     ⟨+ ⟨mul_div :a ⟨get :val a :field y⟩ :b ⟨get :val b :field y⟩ :d scale⟩
+        ⟨mul_div :a ⟨get :val a :field z⟩ :b ⟨get :val b :field z⟩ :d scale⟩⟩⟩
+⦄⟩
+
+⟨fn :name loop_alloc_with_arena :params ⟦(iters i32)⟧ :ret i32 :effects alloc :body ⦃
+  ⟨let :name total :type i32 :val 0⟩
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨while :cond ⟨< i iters⟩ :body ⦃
+    ⟨let :name s :type i32 :val ⟨with_arena :body ⦃
+      ⟨let :name v :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x i :y 2 :z 3⟧⟩⟩
+      ⟨let :name b :type Bytes :val ⟨bytes_new :len 64⟩⟩
+      ⟨+ ⟨get :val v :field x⟩ ⟨bytes_len :buf b⟩⟩
+    ⦄⟩⟩
+    ⟨≔ :var total :val ⟨+ total s⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+  total
+⦄⟩
+
+⟨fn :name arena_unit_and_bool :params ⟦(x i32)⟧ :ret bool :effects alloc :body ⦃
+  ⟨with_arena :body ⦃
+    ⟨let :name v :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x x :y 0 :z 0⟧⟩⟩
+    ⟨let :name ignored :type i32 :val ⟨get :val v :field x⟩⟩
+    unit
+  ⦄⟩
+  ⟨with_arena :body ⦃
+    ⟨let :name v :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x x :y 1 :z 0⟧⟩⟩
+    ⟨> ⟨get :val v :field x⟩ 0⟩
+  ⦄⟩
+⦄⟩
+
+⟨test :name test_mul_div_overflow_safe :body ⦃
+  ⟨∧ ⟨≡ ⟨mul_div :a 1_000_000 :b 1_000_000 :d 1_000_000⟩ 1_000_000⟩
+     ⟨∧ ⟨≡ ⟨mul_div :a -100_000 :b 100_000 :d 256⟩ -39_062_500⟩
+        ⟨≡ ⟨mul_div :a 2_000_000_000 :b 3 :d 6⟩ 1_000_000_000⟩⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_dot_scaled_pure :body ⦃
+  ⟨let :name a :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 100_000 :y 200_000 :z 0⟧⟩⟩
+  ⟨let :name b :type Vec3 :val ⟨new :type Vec3 :fields ⟦:x 100_000 :y 50_000 :z 0⟧⟩⟩
+  ⟨call :fn dot_scaled :args ⟦:a a :b b :scale 1000⟧⟩
+⦄ :expect 20_000_000⟩
+
+⟨test :name test_with_arena_exceeds_256kb_safely :body ⦃
+  ; 5000 iterations * (12 + 68 = 80 B) = 400 KB > 256 KB fixed linear memory
+  ⟨call :fn loop_alloc_with_arena :args ⟦:iters 5000⟧⟩
+⦄ :expect 12_817_500⟩
+
+⟨test :name test_with_arena_unit_and_bool :body ⦃
+  ⟨∧ ⟨call :fn arena_unit_and_bool :args ⟦:x 5⟧⟩
+     ⟨¬ ⟨call :fn arena_unit_and_bool :args ⟦:x -1⟧⟩⟩⟩
+⦄ :expect true⟩

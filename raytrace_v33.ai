@@ -1,0 +1,649 @@
+; Mini fixed-point raytracer in AI-Lang (Phase 33)
+; Renders a 64x48 binary PPM (P6) image using i32 fixed-point arithmetic only.
+
+⟨import :path b"std_num.ai"⟩
+
+; --- Constants ---
+⟨const :name FP_SCALE :type i32 :val 256⟩
+⟨const :name IMG_W :type i32 :val 64⟩
+⟨const :name IMG_H :type i32 :val 48⟩
+⟨const :name HIT_EPS :type i32 :val 8⟩
+⟨const :name SHADOW_BIAS :type i32 :val 16⟩
+⟨const :name MAX_COORD :type i32 :val 16384⟩
+⟨const :name MAX_ISQRT_ROOT :type i32 :val 46340⟩
+
+⟨const :name MAT_NONE :type i32 :val 0⟩
+⟨const :name MAT_GROUND :type i32 :val 1⟩
+⟨const :name MAT_SPHERE_MIRROR :type i32 :val 2⟩
+⟨const :name MAT_SPHERE_MATTE :type i32 :val 3⟩
+
+; --- Structs ---
+⟨struct :name Vec3 :fields ⟦(x i32) (y i32) (z i32)⟧⟩
+⟨struct :name Color :fields ⟦(r i32) (g i32) (b i32)⟧⟩
+⟨struct :name HitInfo :fields ⟦(t i32) (mat i32)⟧⟩
+
+; --- Pure Fixed-Point & Integer Math ---
+⟨fn :name isqrt :params ⟦(n i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≤ n 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨when :cond ⟨≡ n 1⟩ :then ⟨return :val 1⟩⟩
+  ⟨let :name lo :type i32 :val 1⟩
+  ⟨let :name hi :type i32 :val ⟨call :fn min_i32 :args ⟦:a n :b MAX_ISQRT_ROOT⟧⟩⟩
+  ⟨let :name ans :type i32 :val 1⟩
+  ⟨while :cond ⟨≤ lo hi⟩ :body ⦃
+    ⟨let :name mid :type i32 :val ⟨+ lo ⟨/ ⟨- hi lo⟩ 2⟩⟩⟩
+    ⟨let :name sq :type i32 :val ⟨* mid mid⟩⟩
+    ⟨cond :cases ⟦
+      (⟨≡ sq n⟩ ⟨return :val mid⟩)
+      (⟨< sq n⟩ ⦃
+        ⟨≔ :var ans :val mid⟩
+        ⟨≔ :var lo :val ⟨+ mid 1⟩⟩
+      ⦄)
+    ⟧ :else ⦃
+      ⟨≔ :var hi :val ⟨- mid 1⟩⟩
+    ⦄⟩
+  ⦄⟩
+  ans
+⦄⟩
+
+⟨fn :name mul_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨/ ⟨* a b⟩ FP_SCALE⟩
+⦄⟩
+
+⟨fn :name div_s :params ⟦(a i32) (b i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨≡ b 0⟩
+    :then 0
+    :else ⟨/ ⟨* a FP_SCALE⟩ b⟩⟩
+⦄⟩
+
+⟨fn :name vec_dot_s :params ⟦(a Vec3) (b Vec3)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name dx :type i32 :val ⟨* ⟨get :val a :field x⟩ ⟨get :val b :field x⟩⟩⟩
+  ⟨let :name dy :type i32 :val ⟨* ⟨get :val a :field y⟩ ⟨get :val b :field y⟩⟩⟩
+  ⟨let :name dz :type i32 :val ⟨* ⟨get :val a :field z⟩ ⟨get :val b :field z⟩⟩⟩
+  ⟨/ ⟨+ ⟨+ dx dy⟩ dz⟩ FP_SCALE⟩
+⦄⟩
+
+⟨fn :name vec_max_abs :params ⟦(v Vec3)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name ax :type i32 :val ⟨call :fn abs_i32 :args ⟦:x ⟨get :val v :field x⟩⟧⟩⟩
+  ⟨let :name ay :type i32 :val ⟨call :fn abs_i32 :args ⟦:x ⟨get :val v :field y⟩⟧⟩⟩
+  ⟨let :name az :type i32 :val ⟨call :fn abs_i32 :args ⟦:x ⟨get :val v :field z⟩⟧⟩⟩
+  ⟨call :fn max_i32 :args ⟦:a ax :b ⟨call :fn max_i32 :args ⟦:a ay :b az⟧⟩⟧⟩
+⦄⟩
+
+⟨fn :name vec_len :params ⟦(v Vec3)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name m :type i32 :val ⟨call :fn vec_max_abs :args ⟦:v v⟧⟩⟩
+  ⟨when :cond ⟨≡ m 0⟩ :then ⟨return :val 0⟩⟩
+  ⟨let :name x :type i32 :val ⟨get :val v :field x⟩⟩
+  ⟨let :name y :type i32 :val ⟨get :val v :field y⟩⟩
+  ⟨let :name z :type i32 :val ⟨get :val v :field z⟩⟩
+  ⟨if :cond ⟨> m 20000⟩
+    :then ⦃
+      ⟨let :name sc :type i32 :val ⟨+ ⟨/ m 20000⟩ 1⟩⟩
+      ⟨let :name sx :type i32 :val ⟨/ x sc⟩⟩
+      ⟨let :name sy :type i32 :val ⟨/ y sc⟩⟩
+      ⟨let :name sz :type i32 :val ⟨/ z sc⟩⟩
+      ⟨* ⟨call :fn isqrt :args ⟦:n ⟨+ ⟨+ ⟨* sx sx⟩ ⟨* sy sy⟩⟩ ⟨* sz sz⟩⟩⟧⟩ sc⟩
+    ⦄
+    :else ⟨call :fn isqrt :args ⟦:n ⟨+ ⟨+ ⟨* x x⟩ ⟨* y y⟩⟩ ⟨* z z⟩⟩⟧⟩⟩
+⦄⟩
+
+; --- Vector Constructors & Operations (alloc) ---
+⟨fn :name vec3 :params ⟦(x i32) (y i32) (z i32)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨new :type Vec3 :fields ⟦:x x :y y :z z⟧⟩
+⦄⟩
+
+⟨fn :name rgb :params ⟦(r i32) (g i32) (b i32)⟧ :ret Color :effects alloc :body ⦃
+  ⟨new :type Color :fields ⟦
+    :r ⟨call :fn clamp_i32 :args ⟦:x r :lo 0 :hi 255⟧⟩
+    :g ⟨call :fn clamp_i32 :args ⟦:x g :lo 0 :hi 255⟧⟩
+    :b ⟨call :fn clamp_i32 :args ⟦:x b :lo 0 :hi 255⟧⟩
+  ⟧⟩
+⦄⟩
+
+⟨fn :name vec_add :params ⟦(a Vec3) (b Vec3)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨new :type Vec3 :fields ⟦
+    :x ⟨+ ⟨get :val a :field x⟩ ⟨get :val b :field x⟩⟩
+    :y ⟨+ ⟨get :val a :field y⟩ ⟨get :val b :field y⟩⟩
+    :z ⟨+ ⟨get :val a :field z⟩ ⟨get :val b :field z⟩⟩
+  ⟧⟩
+⦄⟩
+
+⟨fn :name vec_sub :params ⟦(a Vec3) (b Vec3)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨new :type Vec3 :fields ⟦
+    :x ⟨- ⟨get :val a :field x⟩ ⟨get :val b :field x⟩⟩
+    :y ⟨- ⟨get :val a :field y⟩ ⟨get :val b :field y⟩⟩
+    :z ⟨- ⟨get :val a :field z⟩ ⟨get :val b :field z⟩⟩
+  ⟧⟩
+⦄⟩
+
+⟨fn :name vec_scale :params ⟦(v Vec3) (s i32)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨new :type Vec3 :fields ⟦
+    :x ⟨call :fn mul_s :args ⟦:a ⟨get :val v :field x⟩ :b s⟧⟩
+    :y ⟨call :fn mul_s :args ⟦:a ⟨get :val v :field y⟩ :b s⟧⟩
+    :z ⟨call :fn mul_s :args ⟦:a ⟨get :val v :field z⟩ :b s⟧⟩
+  ⟧⟩
+⦄⟩
+
+⟨fn :name vec_norm :params ⟦(v Vec3)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨let :name len :type i32 :val ⟨call :fn vec_len :args ⟦:v v⟧⟩⟩
+  ⟨when :cond ⟨≡ len 0⟩ :then ⟨return :val ⟨new :type Vec3 :fields ⟦:x 0 :y 0 :z 0⟧⟩⟩⟩
+  ⟨let :name vx :type i32 :val ⟨get :val v :field x⟩⟩
+  ⟨let :name vy :type i32 :val ⟨get :val v :field y⟩⟩
+  ⟨let :name vz :type i32 :val ⟨get :val v :field z⟩⟩
+  ⟨let :name m :type i32 :val ⟨call :fn vec_max_abs :args ⟦:v v⟧⟩⟩
+  ⟨if :cond ⟨> m 8000000⟩
+    :then ⦃
+      ⟨let :name sc :type i32 :val ⟨+ ⟨/ m 8000000⟩ 1⟩⟩
+      ⟨let :name slen :type i32 :val ⟨call :fn max_i32 :args ⟦:a 1 :b ⟨/ len sc⟩⟧⟩⟩
+      ⟨new :type Vec3 :fields ⟦
+        :x ⟨/ ⟨* ⟨/ vx sc⟩ FP_SCALE⟩ slen⟩
+        :y ⟨/ ⟨* ⟨/ vy sc⟩ FP_SCALE⟩ slen⟩
+        :z ⟨/ ⟨* ⟨/ vz sc⟩ FP_SCALE⟩ slen⟩
+      ⟧⟩
+    ⦄
+    :else ⟨new :type Vec3 :fields ⟦
+      :x ⟨/ ⟨* vx FP_SCALE⟩ len⟩
+      :y ⟨/ ⟨* vy FP_SCALE⟩ len⟩
+      :z ⟨/ ⟨* vz FP_SCALE⟩ len⟩
+    ⟧⟩⟩
+⦄⟩
+
+⟨fn :name vec_reflect :params ⟦(v Vec3) (n Vec3)⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨let :name d :type i32 :val ⟨* 2 ⟨call :fn vec_dot_s :args ⟦:a v :b n⟧⟩⟩⟩
+  ⟨let :name scaled_n :type i32 :val d⟩
+  ⟨call :fn vec_sub :args ⟦:a v :b ⟨call :fn vec_scale :args ⟦:v n :s scaled_n⟧⟩⟧⟩
+⦄⟩
+
+; --- Pure Ray-Geometry Intersections ---
+⟨fn :name hit_sphere_xyz :params ⟦(rox i32) (roy i32) (roz i32) (rdx i32) (rdy i32) (rdz i32) (cx i32) (cy i32) (cz i32) (radius i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨let :name ocx :type i32 :val ⟨- rox cx⟩⟩
+  ⟨let :name ocy :type i32 :val ⟨- roy cy⟩⟩
+  ⟨let :name ocz :type i32 :val ⟨- roz cz⟩⟩
+  ⟨let :name m :type i32 :val ⟨call :fn max_i32 :args ⟦
+    :a ⟨call :fn abs_i32 :args ⟦:x ocx⟧⟩
+    :b ⟨call :fn max_i32 :args ⟦
+      :a ⟨call :fn abs_i32 :args ⟦:x ocy⟧⟩
+      :b ⟨call :fn abs_i32 :args ⟦:x ocz⟧⟩
+    ⟧⟩
+  ⟧⟩⟩
+  ⟨when :cond ⟨> m MAX_COORD⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name a :type i32 :val ⟨/ ⟨+ ⟨+ ⟨* rdx rdx⟩ ⟨* rdy rdy⟩⟩ ⟨* rdz rdz⟩⟩ FP_SCALE⟩⟩
+  ⟨when :cond ⟨≤ a 0⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name b :type i32 :val ⟨/ ⟨+ ⟨+ ⟨* ocx rdx⟩ ⟨* ocy rdy⟩⟩ ⟨* ocz rdz⟩⟩ FP_SCALE⟩⟩
+  ⟨let :name c :type i32 :val ⟨-
+    ⟨/ ⟨+ ⟨+ ⟨* ocx ocx⟩ ⟨* ocy ocy⟩⟩ ⟨* ocz ocz⟩⟩ FP_SCALE⟩
+    ⟨call :fn mul_s :args ⟦:a radius :b radius⟧⟩
+  ⟩⟩
+  ⟨let :name disc :type i32 :val ⟨- ⟨* b b⟩ ⟨* a c⟩⟩⟩
+  ⟨when :cond ⟨< disc 0⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name sq :type i32 :val ⟨call :fn isqrt :args ⟦:n disc⟧⟩⟩
+  ⟨let :name t1 :type i32 :val ⟨/ ⟨* ⟨- ⟨- 0 b⟩ sq⟩ FP_SCALE⟩ a⟩⟩
+  ⟨when :cond ⟨> t1 HIT_EPS⟩ :then ⟨return :val t1⟩⟩
+  ⟨let :name t2 :type i32 :val ⟨/ ⟨* ⟨+ ⟨- 0 b⟩ sq⟩ FP_SCALE⟩ a⟩⟩
+  ⟨if :cond ⟨> t2 HIT_EPS⟩ :then t2 :else -1⟩
+⦄⟩
+
+⟨fn :name hit_sphere_t :params ⟦(ro Vec3) (rd Vec3) (center Vec3) (radius i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨call :fn hit_sphere_xyz :args ⟦
+    :rox ⟨get :val ro :field x⟩ :roy ⟨get :val ro :field y⟩ :roz ⟨get :val ro :field z⟩
+    :rdx ⟨get :val rd :field x⟩ :rdy ⟨get :val rd :field y⟩ :rdz ⟨get :val rd :field z⟩
+    :cx ⟨get :val center :field x⟩ :cy ⟨get :val center :field y⟩ :cz ⟨get :val center :field z⟩
+    :radius radius
+  ⟧⟩
+⦄⟩
+
+⟨fn :name hit_ground_xyz :params ⟦(roy i32) (rdy i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨when :cond ⟨≡ rdy 0⟩ :then ⟨return :val -1⟩⟩
+  ⟨when :cond ⟨∧ ⟨> roy 0⟩ ⟨> rdy 0⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨when :cond ⟨∧ ⟨< roy 0⟩ ⟨< rdy 0⟩⟩ :then ⟨return :val -1⟩⟩
+  ⟨let :name t :type i32 :val ⟨/ ⟨* ⟨- 0 roy⟩ FP_SCALE⟩ rdy⟩⟩
+  ⟨if :cond ⟨> t HIT_EPS⟩ :then t :else -1⟩
+⦄⟩
+
+⟨fn :name hit_ground_t :params ⟦(ro Vec3) (rd Vec3)⟧ :ret i32 :effects pure :body ⦃
+  ⟨call :fn hit_ground_xyz :args ⟦:roy ⟨get :val ro :field y⟩ :rdy ⟨get :val rd :field y⟩⟧⟩
+⦄⟩
+
+; --- In-place Vec3 / Color Helpers (zero-alloc, mem) ---
+⟨fn :name set_vec3 :params ⟦(out Vec3) (x i32) (y i32) (z i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨set :val out :field x :to x⟩
+  ⟨set :val out :field y :to y⟩
+  ⟨set :val out :field z :to z⟩
+⦄⟩
+
+⟨fn :name set_rgb :params ⟦(out Color) (r i32) (g i32) (b i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨set :val out :field r :to ⟨call :fn clamp_i32 :args ⟦:x r :lo 0 :hi 255⟧⟩⟩
+  ⟨set :val out :field g :to ⟨call :fn clamp_i32 :args ⟦:x g :lo 0 :hi 255⟧⟩⟩
+  ⟨set :val out :field b :to ⟨call :fn clamp_i32 :args ⟦:x b :lo 0 :hi 255⟧⟩⟩
+⦄⟩
+
+⟨fn :name vec_norm_into :params ⟦(out Vec3) (vx i32) (vy i32) (vz i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn set_vec3 :args ⟦:out out :x vx :y vy :z vz⟧⟩
+  ⟨let :name len :type i32 :val ⟨call :fn vec_len :args ⟦:v out⟧⟩⟩
+  ⟨when :cond ⟨≡ len 0⟩ :then ⦃
+    ⟨call :fn set_vec3 :args ⟦:out out :x 0 :y 0 :z 0⟧⟩
+    ⟨return⟩
+  ⦄⟩
+  ⟨let :name m :type i32 :val ⟨call :fn vec_max_abs :args ⟦:v out⟧⟩⟩
+  ⟨if :cond ⟨> m 8000000⟩
+    :then ⦃
+      ⟨let :name sc :type i32 :val ⟨+ ⟨/ m 8000000⟩ 1⟩⟩
+      ⟨let :name slen :type i32 :val ⟨call :fn max_i32 :args ⟦:a 1 :b ⟨/ len sc⟩⟧⟩⟩
+      ⟨call :fn set_vec3 :args ⟦
+        :out out
+        :x ⟨/ ⟨* ⟨/ vx sc⟩ FP_SCALE⟩ slen⟩
+        :y ⟨/ ⟨* ⟨/ vy sc⟩ FP_SCALE⟩ slen⟩
+        :z ⟨/ ⟨* ⟨/ vz sc⟩ FP_SCALE⟩ slen⟩
+      ⟧⟩
+    ⦄
+    :else ⟨call :fn set_vec3 :args ⟦
+      :out out
+      :x ⟨/ ⟨* vx FP_SCALE⟩ len⟩
+      :y ⟨/ ⟨* vy FP_SCALE⟩ len⟩
+      :z ⟨/ ⟨* vz FP_SCALE⟩ len⟩
+    ⟧⟩⟩
+⦄⟩
+
+; --- Scene Definition ---
+⟨fn :name sphere1_center :params ⟦⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨call :fn vec3 :args ⟦:x -280 :y 256 :z 220⟧⟩
+⦄⟩
+
+⟨fn :name sphere1_radius :params ⟦⟧ :ret i32 :effects pure :body ⦃
+  256
+⦄⟩
+
+⟨fn :name sphere2_center :params ⟦⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨call :fn vec3 :args ⟦:x 290 :y 200 :z 100⟧⟩
+⦄⟩
+
+⟨fn :name sphere2_radius :params ⟦⟧ :ret i32 :effects pure :body ⦃
+  200
+⦄⟩
+
+⟨fn :name light_dir :params ⟦⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨call :fn vec_norm :args ⟦:v ⟨call :fn vec3 :args ⟦:x 256 :y 384 :z -200⟧⟩⟧⟩
+⦄⟩
+
+⟨fn :name scene_intersect_into :params ⟦(out HitInfo) (ro Vec3) (rd Vec3)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name best_t :type i32 :val 1000000⟩
+  ⟨let :name best_mat :type i32 :val MAT_NONE⟩
+  ⟨let :name rox :type i32 :val ⟨get :val ro :field x⟩⟩
+  ⟨let :name roy :type i32 :val ⟨get :val ro :field y⟩⟩
+  ⟨let :name roz :type i32 :val ⟨get :val ro :field z⟩⟩
+  ⟨let :name rdx :type i32 :val ⟨get :val rd :field x⟩⟩
+  ⟨let :name rdy :type i32 :val ⟨get :val rd :field y⟩⟩
+  ⟨let :name rdz :type i32 :val ⟨get :val rd :field z⟩⟩
+
+  ⟨let :name tg :type i32 :val ⟨call :fn hit_ground_xyz :args ⟦:roy roy :rdy rdy⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> tg 0⟩ ⟨< tg best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val tg⟩
+    ⟨≔ :var best_mat :val MAT_GROUND⟩
+  ⦄⟩
+
+  ⟨let :name t1 :type i32 :val ⟨call :fn hit_sphere_xyz :args ⟦
+    :rox rox :roy roy :roz roz :rdx rdx :rdy rdy :rdz rdz
+    :cx -280 :cy 256 :cz 220 :radius 256
+  ⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> t1 0⟩ ⟨< t1 best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val t1⟩
+    ⟨≔ :var best_mat :val MAT_SPHERE_MIRROR⟩
+  ⦄⟩
+
+  ⟨let :name t2 :type i32 :val ⟨call :fn hit_sphere_xyz :args ⟦
+    :rox rox :roy roy :roz roz :rdx rdx :rdy rdy :rdz rdz
+    :cx 290 :cy 200 :cz 100 :radius 200
+  ⟧⟩⟩
+  ⟨when :cond ⟨∧ ⟨> t2 0⟩ ⟨< t2 best_t⟩⟩ :then ⦃
+    ⟨≔ :var best_t :val t2⟩
+    ⟨≔ :var best_mat :val MAT_SPHERE_MATTE⟩
+  ⦄⟩
+
+  ⟨set :val out :field t :to best_t⟩
+  ⟨set :val out :field mat :to best_mat⟩
+⦄⟩
+
+⟨fn :name in_shadow_xyz :params ⟦(p Vec3) (n Vec3) (ldir Vec3)⟧ :ret bool :effects pure :body ⦃
+  ⟨let :name bx :type i32 :val ⟨+ ⟨get :val p :field x⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field x⟩ :b SHADOW_BIAS⟧⟩⟩⟩
+  ⟨let :name by :type i32 :val ⟨+ ⟨get :val p :field y⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field y⟩ :b SHADOW_BIAS⟧⟩⟩⟩
+  ⟨let :name bz :type i32 :val ⟨+ ⟨get :val p :field z⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field z⟩ :b SHADOW_BIAS⟧⟩⟩⟩
+  ⟨let :name ldx :type i32 :val ⟨get :val ldir :field x⟩⟩
+  ⟨let :name ldy :type i32 :val ⟨get :val ldir :field y⟩⟩
+  ⟨let :name ldz :type i32 :val ⟨get :val ldir :field z⟩⟩
+  ⟨let :name h1 :type i32 :val ⟨call :fn hit_sphere_xyz :args ⟦
+    :rox bx :roy by :roz bz :rdx ldx :rdy ldy :rdz ldz
+    :cx -280 :cy 256 :cz 220 :radius 256
+  ⟧⟩⟩
+  ⟨when :cond ⟨> h1 0⟩ :then ⟨return :val true⟩⟩
+  ⟨let :name h2 :type i32 :val ⟨call :fn hit_sphere_xyz :args ⟦
+    :rox bx :roy by :roz bz :rdx ldx :rdy ldy :rdz ldz
+    :cx 290 :cy 200 :cz 100 :radius 200
+  ⟧⟩⟩
+  ⟨> h2 0⟩
+⦄⟩
+
+⟨fn :name in_shadow :params ⟦(p Vec3) (n Vec3) (ldir Vec3)⟧ :ret bool :effects pure :body ⦃
+  ⟨call :fn in_shadow_xyz :args ⟦:p p :n n :ldir ldir⟧⟩
+⦄⟩
+
+; --- Shading ---
+⟨fn :name floor_div_tile :params ⟦(v i32)⟧ :ret i32 :effects pure :body ⦃
+  ⟨if :cond ⟨< v 0⟩
+    :then ⟨/ ⟨- v 255⟩ 256⟩
+    :else ⟨/ v 256⟩⟩
+⦄⟩
+
+⟨fn :name sky_color_into :params ⟦(out Color) (rd Vec3)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name t :type i32 :val ⟨call :fn clamp_i32 :args ⟦:x ⟨get :val rd :field y⟩ :lo 0 :hi FP_SCALE⟧⟩⟩
+  ⟨let :name inv_t :type i32 :val ⟨- FP_SCALE t⟩⟩
+  ⟨let :name r :type i32 :val ⟨/ ⟨+ ⟨* 210 inv_t⟩ ⟨* 45 t⟩⟩ FP_SCALE⟩⟩
+  ⟨let :name g :type i32 :val ⟨/ ⟨+ ⟨* 232 inv_t⟩ ⟨* 105 t⟩⟩ FP_SCALE⟩⟩
+  ⟨let :name b :type i32 :val ⟨/ ⟨+ ⟨* 255 inv_t⟩ ⟨* 220 t⟩⟩ FP_SCALE⟩⟩
+  ⟨call :fn set_rgb :args ⟦:out out :r r :g g :b b⟧⟩
+⦄⟩
+
+⟨fn :name apply_lighting_into :params ⟦(out Color) (br i32) (bg i32) (bb i32) (p Vec3) (n Vec3) (ldir Vec3)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name ndotl :type i32 :val ⟨call :fn max_i32 :args ⟦:a 0 :b ⟨call :fn vec_dot_s :args ⟦:a n :b ldir⟧⟩⟧⟩⟩
+  ⟨let :name shadow :type bool :val ⟨call :fn in_shadow_xyz :args ⟦:p p :n n :ldir ldir⟧⟩⟩
+  ; Ambient = 64/256 (25%), Diffuse = 192/256 (75%) when lit
+  ⟨let :name diff :type i32 :val ⟨if :cond shadow :then 0 :else ⟨call :fn mul_s :args ⟦:a ndotl :b 192⟧⟩⟩⟩
+  ⟨let :name bright :type i32 :val ⟨call :fn clamp_i32 :args ⟦:x ⟨+ 64 diff⟩ :lo 0 :hi 280⟧⟩⟩
+  ⟨call :fn set_rgb :args ⟦
+    :out out
+    :r ⟨/ ⟨* br bright⟩ FP_SCALE⟩
+    :g ⟨/ ⟨* bg bright⟩ FP_SCALE⟩
+    :b ⟨/ ⟨* bb bright⟩ FP_SCALE⟩
+  ⟧⟩
+⦄⟩
+
+⟨fn :name apply_lighting :params ⟦(base Color) (p Vec3) (n Vec3)⟧ :ret Color :effects mem :body ⦃
+  ⟨let :name ldir :type Vec3 :val ⟨call :fn light_dir :args ⟦⟧⟩⟩
+  ⟨let :name out :type Color :val ⟨call :fn rgb :args ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨call :fn apply_lighting_into :args ⟦
+    :out out
+    :br ⟨get :val base :field r⟩ :bg ⟨get :val base :field g⟩ :bb ⟨get :val base :field b⟩
+    :p p :n n :ldir ldir
+  ⟧⟩
+  out
+⦄⟩
+
+⟨fn :name hit_normal_into :params ⟦(out Vec3) (p Vec3) (mat i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨match :val mat :cases ⟦
+    (MAT_GROUND ⟨call :fn set_vec3 :args ⟦:out out :x 0 :y FP_SCALE :z 0⟧⟩)
+    (MAT_SPHERE_MIRROR ⟨call :fn vec_norm_into :args ⟦
+      :out out
+      :vx ⟨- ⟨get :val p :field x⟩ -280⟩
+      :vy ⟨- ⟨get :val p :field y⟩ 256⟩
+      :vz ⟨- ⟨get :val p :field z⟩ 220⟩
+    ⟧⟩)
+    (MAT_SPHERE_MATTE ⟨call :fn vec_norm_into :args ⟦
+      :out out
+      :vx ⟨- ⟨get :val p :field x⟩ 290⟩
+      :vy ⟨- ⟨get :val p :field y⟩ 200⟩
+      :vz ⟨- ⟨get :val p :field z⟩ 100⟩
+    ⟧⟩)
+  ⟧ :else ⟨call :fn set_vec3 :args ⟦:out out :x 0 :y FP_SCALE :z 0⟧⟩⟩
+⦄⟩
+
+⟨fn :name shade_local_into :params ⟦(out Color) (p Vec3) (n Vec3) (mat i32) (ldir Vec3)⟧ :ret Unit :effects mem :body ⦃
+  ⟨cond :cases ⟦
+    (⟨≡ mat MAT_GROUND⟩ ⦃
+      ⟨let :name fx :type i32 :val ⟨call :fn floor_div_tile :args ⟦:v ⟨get :val p :field x⟩⟧⟩⟩
+      ⟨let :name fz :type i32 :val ⟨call :fn floor_div_tile :args ⟦:v ⟨get :val p :field z⟩⟧⟩⟩
+      ⟨if :cond ⟨≡ ⟨& ⟨+ fx fz⟩ 1⟩ 0⟩
+        :then ⟨call :fn apply_lighting_into :args ⟦:out out :br 220 :bg 220 :bb 210 :p p :n n :ldir ldir⟧⟩
+        :else ⟨call :fn apply_lighting_into :args ⟦:out out :br 55 :bg 95 :bb 65 :p p :n n :ldir ldir⟧⟩⟩
+    ⦄)
+    (⟨≡ mat MAT_SPHERE_MIRROR⟩ ⟨call :fn apply_lighting_into :args ⟦:out out :br 180 :bg 205 :bb 230 :p p :n n :ldir ldir⟧⟩)
+    (⟨≡ mat MAT_SPHERE_MATTE⟩ ⟨call :fn apply_lighting_into :args ⟦:out out :br 225 :bg 70 :bb 55 :p p :n n :ldir ldir⟧⟩)
+  ⟧ :else ⟨call :fn set_rgb :args ⟦:out out :r 0 :g 0 :b 0⟧⟩⟩
+⦄⟩
+
+⟨fn :name trace_no_reflect_into :params ⟦
+  (out Color) (ro Vec3) (rd Vec3) (ldir Vec3)
+  (hit HitInfo) (p Vec3) (n Vec3)
+⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn scene_intersect_into :args ⟦:out hit :ro ro :rd rd⟧⟩
+  ⟨let :name mat :type i32 :val ⟨get :val hit :field mat⟩⟩
+  ⟨when :cond ⟨≡ mat MAT_NONE⟩ :then ⦃
+    ⟨call :fn sky_color_into :args ⟦:out out :rd rd⟧⟩
+    ⟨return⟩
+  ⦄⟩
+  ⟨let :name t :type i32 :val ⟨get :val hit :field t⟩⟩
+  ⟨call :fn set_vec3 :args ⟦
+    :out p
+    :x ⟨+ ⟨get :val ro :field x⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field x⟩ :b t⟧⟩⟩
+    :y ⟨+ ⟨get :val ro :field y⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field y⟩ :b t⟧⟩⟩
+    :z ⟨+ ⟨get :val ro :field z⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field z⟩ :b t⟧⟩⟩
+  ⟧⟩
+  ⟨call :fn hit_normal_into :args ⟦:out n :p p :mat mat⟧⟩
+  ⟨call :fn shade_local_into :args ⟦:out out :p p :n n :mat mat :ldir ldir⟧⟩
+⦄⟩
+
+⟨fn :name trace_ray_into :params ⟦
+  (out Color) (ro Vec3) (rd Vec3) (ldir Vec3) (allow_reflect bool)
+  (hit HitInfo) (p Vec3) (n Vec3) (refl_ro Vec3) (refl_rd Vec3) (refl_c Color)
+⟧ :ret Unit :effects mem :body ⦃
+  ⟨call :fn scene_intersect_into :args ⟦:out hit :ro ro :rd rd⟧⟩
+  ⟨let :name mat :type i32 :val ⟨get :val hit :field mat⟩⟩
+  ⟨when :cond ⟨≡ mat MAT_NONE⟩ :then ⦃
+    ⟨call :fn sky_color_into :args ⟦:out out :rd rd⟧⟩
+    ⟨return⟩
+  ⦄⟩
+  ⟨let :name t :type i32 :val ⟨get :val hit :field t⟩⟩
+  ⟨call :fn set_vec3 :args ⟦
+    :out p
+    :x ⟨+ ⟨get :val ro :field x⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field x⟩ :b t⟧⟩⟩
+    :y ⟨+ ⟨get :val ro :field y⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field y⟩ :b t⟧⟩⟩
+    :z ⟨+ ⟨get :val ro :field z⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val rd :field z⟩ :b t⟧⟩⟩
+  ⟧⟩
+  ⟨call :fn hit_normal_into :args ⟦:out n :p p :mat mat⟧⟩
+  ⟨call :fn shade_local_into :args ⟦:out out :p p :n n :mat mat :ldir ldir⟧⟩
+  ⟨when :cond ⟨∧ allow_reflect ⟨≡ mat MAT_SPHERE_MIRROR⟩⟩ :then ⦃
+    ⟨call :fn set_vec3 :args ⟦
+      :out refl_ro
+      :x ⟨+ ⟨get :val p :field x⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field x⟩ :b SHADOW_BIAS⟧⟩⟩
+      :y ⟨+ ⟨get :val p :field y⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field y⟩ :b SHADOW_BIAS⟧⟩⟩
+      :z ⟨+ ⟨get :val p :field z⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field z⟩ :b SHADOW_BIAS⟧⟩⟩
+    ⟧⟩
+    ⟨let :name d2 :type i32 :val ⟨* 2 ⟨call :fn vec_dot_s :args ⟦:a rd :b n⟧⟩⟩⟩
+    ⟨call :fn vec_norm_into :args ⟦
+      :out refl_rd
+      :vx ⟨- ⟨get :val rd :field x⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field x⟩ :b d2⟧⟩⟩
+      :vy ⟨- ⟨get :val rd :field y⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field y⟩ :b d2⟧⟩⟩
+      :vz ⟨- ⟨get :val rd :field z⟩ ⟨call :fn mul_s :args ⟦:a ⟨get :val n :field z⟩ :b d2⟧⟩⟩
+    ⟧⟩
+    ⟨call :fn trace_no_reflect_into :args ⟦
+      :out refl_c :ro refl_ro :rd refl_rd :ldir ldir :hit hit :p p :n n
+    ⟧⟩
+    ⟨let :name wb :type i32 :val 204⟩
+    ⟨let :name wa :type i32 :val ⟨- FP_SCALE wb⟩⟩
+    ⟨call :fn set_rgb :args ⟦
+      :out out
+      :r ⟨/ ⟨+ ⟨* ⟨get :val out :field r⟩ wa⟩ ⟨* ⟨get :val refl_c :field r⟩ wb⟩⟩ FP_SCALE⟩
+      :g ⟨/ ⟨+ ⟨* ⟨get :val out :field g⟩ wa⟩ ⟨* ⟨get :val refl_c :field g⟩ wb⟩⟩ FP_SCALE⟩
+      :b ⟨/ ⟨+ ⟨* ⟨get :val out :field b⟩ wa⟩ ⟨* ⟨get :val refl_c :field b⟩ wb⟩⟩ FP_SCALE⟩
+    ⟧⟩
+  ⦄⟩
+⦄⟩
+
+⟨fn :name trace_ray :params ⟦(ro Vec3) (rd Vec3) (allow_reflect bool)⟧ :ret Color :effects mem :body ⦃
+  ⟨let :name out :type Color :val ⟨call :fn rgb :args ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name ldir :type Vec3 :val ⟨call :fn light_dir :args ⟦⟧⟩⟩
+  ⟨let :name hit :type HitInfo :val ⟨new :type HitInfo :fields ⟦:t 0 :mat 0⟧⟩⟩
+  ⟨let :name p :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name n :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_ro :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_rd :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_c :type Color :val ⟨call :fn rgb :args ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨call :fn trace_ray_into :args ⟦
+    :out out :ro ro :rd rd :ldir ldir :allow_reflect allow_reflect
+    :hit hit :p p :n n :refl_ro refl_ro :refl_rd refl_rd :refl_c refl_c
+  ⟧⟩
+  out
+⦄⟩
+
+; --- Camera & PPM (P6) Writer ---
+⟨fn :name cam_origin :params ⟦⟧ :ret Vec3 :effects alloc :body ⦃
+  ⟨call :fn vec3 :args ⟦:x 0 :y 320 :z -1024⟧⟩
+⦄⟩
+
+⟨fn :name cam_ray_dir_into :params ⟦(out Vec3) (px i32) (py i32)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name u :type i32 :val ⟨/ ⟨* ⟨- ⟨* px 2⟩ IMG_W⟩ FP_SCALE⟩ IMG_H⟩⟩
+  ⟨let :name v :type i32 :val ⟨/ ⟨* ⟨- ⟨- IMG_H 1⟩ ⟨* py 2⟩⟩ FP_SCALE⟩ IMG_H⟩⟩
+  ⟨call :fn vec_norm_into :args ⟦:out out :vx u :vy ⟨- v 28⟩ :vz 512⟧⟩
+⦄⟩
+
+⟨fn :name push_bytes :params ⟦(out ByteVec) (src Bytes)⟧ :ret Unit :effects mem :body ⦃
+  ⟨let :name i :type i32 :val 0⟩
+  ⟨let :name n :type i32 :val ⟨bytes_len :buf src⟩⟩
+  ⟨while :cond ⟨< i n⟩ :body ⦃
+    ⟨vec_push :vec out :val ⟨bytes_get :buf src :idx i⟩⟩
+    ⟨≔ :var i :val ⟨+ i 1⟩⟩
+  ⦄⟩
+⦄⟩
+
+⟨fn :name push_color :params ⟦(out ByteVec) (c Color)⟧ :ret Unit :effects mem :body ⦃
+  ⟨vec_push :vec out :val ⟨get :val c :field r⟩⟩
+  ⟨vec_push :vec out :val ⟨get :val c :field g⟩⟩
+  ⟨vec_push :vec out :val ⟨get :val c :field b⟩⟩
+⦄⟩
+
+⟨fn :name render_scene :params ⟦⟧ :ret Bytes :effects mem :body ⦃
+  ⟨let :name header :type Bytes :val b"P6\n64 48\n255\n"⟩
+  ⟨let :name out :type ByteVec :val ⟨vec_new :cap 9240⟩⟩
+  ⟨call :fn push_bytes :args ⟦:out out :src header⟧⟩
+  ; Allocate all scratch structs once outside the pixel loop (zero per-pixel heap alloc)
+  ⟨let :name ro :type Vec3 :val ⟨call :fn cam_origin :args ⟦⟧⟩⟩
+  ⟨let :name rd :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name ldir :type Vec3 :val ⟨call :fn light_dir :args ⟦⟧⟩⟩
+  ⟨let :name c :type Color :val ⟨call :fn rgb :args ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name hit :type HitInfo :val ⟨new :type HitInfo :fields ⟦:t 0 :mat 0⟧⟩⟩
+  ⟨let :name p :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name n :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_ro :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_rd :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name refl_c :type Color :val ⟨call :fn rgb :args ⟦:r 0 :g 0 :b 0⟧⟩⟩
+  ⟨let :name py :type i32 :val 0⟩
+  ⟨while :cond ⟨< py IMG_H⟩ :body ⦃
+    ⟨let :name px :type i32 :val 0⟩
+    ⟨while :cond ⟨< px IMG_W⟩ :body ⦃
+      ⟨call :fn cam_ray_dir_into :args ⟦:out rd :px px :py py⟧⟩
+      ⟨call :fn trace_ray_into :args ⟦
+        :out c :ro ro :rd rd :ldir ldir :allow_reflect true
+        :hit hit :p p :n n :refl_ro refl_ro :refl_rd refl_rd :refl_c refl_c
+      ⟧⟩
+      ⟨call :fn push_color :args ⟦:out out :c c⟧⟩
+      ⟨≔ :var px :val ⟨+ px 1⟩⟩
+    ⦄⟩
+    ⟨≔ :var py :val ⟨+ py 1⟩⟩
+  ⦄⟩
+  ⟨vec_to_bytes :vec out⟩
+⦄⟩
+
+; --- Tests ---
+⟨test :name test_isqrt_values :body ⦃
+  ⟨∧
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 0⟧⟩ 0⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 1⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 2⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 3⟧⟩ 1⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 4⟧⟩ 2⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 15⟧⟩ 3⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 16⟧⟩ 4⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 65536⟧⟩ 256⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 2147395600⟧⟩ 46340⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n 2147483647⟧⟩ 46340⟩
+    ⟨≡ ⟨call :fn isqrt :args ⟦:n -100⟧⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_vec_math_and_reflect :body ⦃
+  ⟨let :name a :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 256 :y 0 :z 0⟧⟩⟩
+  ⟨let :name b :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 256 :z 0⟧⟩⟩
+  ⟨let :name v :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 256 :y -256 :z 0⟧⟩⟩
+  ⟨let :name n :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 256 :z 0⟧⟩⟩
+  ⟨let :name r :type Vec3 :val ⟨call :fn vec_reflect :args ⟦:v v :n n⟧⟩⟩
+  ⟨∧
+    ⟨≡ ⟨call :fn vec_dot_s :args ⟦:a a :b b⟧⟩ 0⟩
+    ⟨≡ ⟨call :fn vec_dot_s :args ⟦:a a :b a⟧⟩ 256⟩
+    ⟨≡ ⟨call :fn vec_len :args ⟦:v ⟨call :fn vec3 :args ⟦:x 300 :y 400 :z 0⟧⟩⟧⟩ 500⟩
+    ⟨≡ ⟨get :val r :field x⟩ 256⟩
+    ⟨≡ ⟨get :val r :field y⟩ 256⟩
+    ⟨≡ ⟨get :val r :field z⟩ 0⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_ray_sphere_hit_and_miss :body ⦃
+  ⟨let :name ro :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z -1024⟧⟩⟩
+  ⟨let :name rd_hit :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 256⟧⟩⟩
+  ⟨let :name rd_miss :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 256 :z 0⟧⟩⟩
+  ⟨let :name c :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z 0⟧⟩⟩
+  ⟨let :name th :type i32 :val ⟨call :fn hit_sphere_t :args ⟦:ro ro :rd rd_hit :center c :radius 256⟧⟩⟩
+  ⟨let :name tm :type i32 :val ⟨call :fn hit_sphere_t :args ⟦:ro ro :rd rd_miss :center c :radius 256⟧⟩⟩
+  ⟨∧ ⟨≡ th 768⟩ ⟨≡ tm -1⟩⟩
+⦄ :expect true⟩
+
+⟨test :name test_shadow_darker_than_lit :body ⦃
+  ⟨let :name ldir :type Vec3 :val ⟨call :fn light_dir :args ⟦⟧⟩⟩
+  ; Point behind sphere2 along -light_dir on the ground plane is shadowed
+  ⟨let :name s2 :type Vec3 :val ⟨call :fn sphere2_center :args ⟦⟧⟩⟩
+  ⟨let :name t_sh :type i32 :val ⟨/ ⟨* ⟨get :val s2 :field y⟩ FP_SCALE⟩ ⟨call :fn max_i32 :args ⟦:a 1 :b ⟨get :val ldir :field y⟩⟧⟩⟩⟩
+  ⟨let :name p_sh :type Vec3 :val ⟨call :fn vec_sub :args ⟦:a s2 :b ⟨call :fn vec_scale :args ⟦:v ldir :s t_sh⟧⟩⟧⟩⟩
+  ⟨let :name p_lit :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 0 :z -500⟧⟩⟩
+  ⟨let :name up :type Vec3 :val ⟨call :fn vec3 :args ⟦:x 0 :y 256 :z 0⟧⟩⟩
+  ⟨let :name base :type Color :val ⟨call :fn rgb :args ⟦:r 200 :g 200 :b 200⟧⟩⟩
+  ⟨let :name c_sh :type Color :val ⟨call :fn apply_lighting :args ⟦:base base :p p_sh :n up⟧⟩⟩
+  ⟨let :name c_lit :type Color :val ⟨call :fn apply_lighting :args ⟦:base base :p p_lit :n up⟧⟩⟩
+  ⟨∧
+    ⟨call :fn in_shadow :args ⟦:p p_sh :n up :ldir ldir⟧⟩
+    ⟨¬ ⟨call :fn in_shadow :args ⟦:p p_lit :n up :ldir ldir⟧⟩⟩
+    ⟨< ⟨get :val c_sh :field r⟩ ⟨get :val c_lit :field r⟩⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_reflection_changes_color :body ⦃
+  ⟨let :name ro :type Vec3 :val ⟨call :fn cam_origin :args ⟦⟧⟩⟩
+  ; Aim directly at mirror sphere1 center
+  ⟨let :name rd :type Vec3 :val ⟨call :fn vec_norm :args ⟦:v ⟨call :fn vec_sub :args ⟦:a ⟨call :fn sphere1_center :args ⟦⟧⟩ :b ro⟧⟩⟧⟩⟩
+  ⟨let :name c_refl :type Color :val ⟨call :fn trace_ray :args ⟦:ro ro :rd rd :allow_reflect true⟧⟩⟩
+  ⟨let :name c_norefl :type Color :val ⟨call :fn trace_ray :args ⟦:ro ro :rd rd :allow_reflect false⟧⟩⟩
+  ⟨∨
+    ⟨≠ ⟨get :val c_refl :field r⟩ ⟨get :val c_norefl :field r⟩⟩
+    ⟨≠ ⟨get :val c_refl :field g⟩ ⟨get :val c_norefl :field g⟩⟩
+    ⟨≠ ⟨get :val c_refl :field b⟩ ⟨get :val c_norefl :field b⟩⟩
+  ⟩
+⦄ :expect true⟩
+
+⟨test :name test_render_ppm_header_and_colors :body ⦃
+  ⟨let :name img :type Bytes :val ⟨call :fn render_scene :args ⟦⟧⟩⟩
+  ⟨let :name header :type Bytes :val b"P6\n64 48\n255\n"⟩
+  ⟨let :name hlen :type i32 :val ⟨bytes_len :buf header⟩⟩
+  ⟨let :name expected_len :type i32 :val ⟨+ hlen ⟨* ⟨* IMG_W IMG_H⟩ 3⟩⟩⟩
+  ; Top-left pixel (0,0) = sky
+  ⟨let :name sky_off :type i32 :val hlen⟩
+  ⟨let :name sky_b :type i32 :val ⟨bytes_get :buf img :idx ⟨+ sky_off 2⟩⟩⟩
+  ; Bottom-left pixel (0,47) = ground
+  ⟨let :name gnd_off :type i32 :val ⟨+ hlen ⟨* ⟨* 47 IMG_W⟩ 3⟩⟩⟩
+  ⟨let :name gnd_r :type i32 :val ⟨bytes_get :buf img :idx gnd_off⟩⟩
+  ⟨let :name gnd_g :type i32 :val ⟨bytes_get :buf img :idx ⟨+ gnd_off 1⟩⟩⟩
+  ⟨let :name gnd_b :type i32 :val ⟨bytes_get :buf img :idx ⟨+ gnd_off 2⟩⟩⟩
+  ; Pixel roughly on sphere2 (right red sphere)
+  ⟨let :name sph_off :type i32 :val ⟨+ hlen ⟨* ⟨+ ⟨* 26 IMG_W⟩ 45⟩ 3⟩⟩⟩
+  ⟨let :name sph_r :type i32 :val ⟨bytes_get :buf img :idx sph_off⟩⟩
+  ⟨let :name sph_g :type i32 :val ⟨bytes_get :buf img :idx ⟨+ sph_off 1⟩⟩⟩
+  ⟨let :name sph_b :type i32 :val ⟨bytes_get :buf img :idx ⟨+ sph_off 2⟩⟩⟩
+  ⟨∧
+    ⟨call :fn bytes_starts_with :args ⟦:src img :offset 0 :prefix b"P6\n"⟧⟩
+    ⟨call :fn bytes_starts_with :args ⟦:src img :offset 0 :prefix header⟧⟩
+    ⟨≡ ⟨bytes_len :buf img⟩ expected_len⟩
+    ; Sky is bluish
+    ⟨> sky_b 180⟩
+    ; Red sphere is distinctly redder than green/blue
+    ⟨> sph_r sph_g⟩
+    ⟨> sph_r sph_b⟩
+    ; Sky differs from ground
+    ⟨∨ ⟨≠ sky_b gnd_b⟩ ⟨≠ ⟨bytes_get :buf img :idx sky_off⟩ gnd_r⟩⟩
+    ; Ground differs from red sphere
+    ⟨∨ ⟨≠ gnd_r sph_r⟩ ⟨≠ gnd_g sph_g⟩ ⟨≠ gnd_b sph_b⟩⟩
+  ⟩
+⦄ :expect true⟩

@@ -781,6 +781,40 @@ def compile_func(sig: FuncSig, body: Any, funcs: Dict[str, FuncSig],
                     out = ac + b'\x04\x7f\x41\x01\x05' + out + b'\x0b'
             return 'bool', out
 
+        if op == 'mul_div':
+            args = extract_labeled_args(node.items[1:], node.line, node.col, [':a', ':b', ':d'])
+            at, ac = emit(args[':a'], cur_env)
+            bt, bc = emit(args[':b'], cur_env)
+            dt, dc = emit(args[':d'], cur_env)
+            if at != 'i32':
+                raise CompileError("E_TYPE_MISMATCH", ":a of 'mul_div' must be i32", args[':a'].line, args[':a'].col, expected='i32', actual=at)
+            if bt != 'i32':
+                raise CompileError("E_TYPE_MISMATCH", ":b of 'mul_div' must be i32", args[':b'].line, args[':b'].col, expected='i32', actual=bt)
+            if dt != 'i32':
+                raise CompileError("E_TYPE_MISMATCH", ":d of 'mul_div' must be i32", args[':d'].line, args[':d'].col, expected='i32', actual=dt)
+            # i64 widening intermediate: i32.wrap_i64((i64.extend_i32_s(a) * i64.extend_i32_s(b)) / i64.extend_i32_s(d))
+            return 'i32', ac + b'\xac' + bc + b'\xac\x7e' + dc + b'\xac\x7f\xa7'
+
+        if op == 'with_arena':
+            args = extract_labeled_args(node.items[1:], node.line, node.col, [':body'])
+            mark_tmp = alloc_local('i32')
+            bt, bc = emit(args[':body'], cur_env)
+            if bt not in ('i32', 'bool', 'Unit', '⊥'):
+                raise CompileError(
+                    "E_TYPE_MISMATCH",
+                    f"'with_arena' body cannot return heap reference type '{bt}' (prevents dangling pointers)",
+                    args[':body'].line, args[':body'].col,
+                    expected='i32|bool|Unit', actual=bt
+                )
+            save = b'\x23\x00\x21' + encode_uleb128(mark_tmp)
+            restore = b'\x20' + encode_uleb128(mark_tmp) + b'\x24\x00'
+            if bt in ('i32', 'bool'):
+                res_tmp = alloc_local('i32')
+                return bt, save + bc + b'\x21' + encode_uleb128(res_tmp) + restore + b'\x20' + encode_uleb128(res_tmp)
+            if bt == 'Unit':
+                return 'Unit', save + bc + restore
+            return '⊥', save + bc
+
         if op == 'in_range':
             args = extract_labeled_args(node.items[1:], node.line, node.col, [':val', ':lo', ':hi'])
             vt, vc = emit(args[':val'], cur_env)
